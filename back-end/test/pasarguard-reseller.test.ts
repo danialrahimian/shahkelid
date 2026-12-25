@@ -94,3 +94,38 @@ describe("PasarGuard with a reseller's account", () => {
     assert.deepEqual(off.asked, ["/sub/abc/xray", "/sub/abc/links"]);
   });
 });
+
+describe("PasarGuard subscription refresh", () => {
+  it("requests URLs explicitly, including for a reseller without system.read", async () => {
+    const { driver } = panel({
+      "/api/system": () => json({}, 403),
+      "/api/users?offset=0&limit=1&load_sub=true&sort=username": () =>
+        json({ users: [{ id: 7, username: "sk_test", status: "active", subscription_url: "/sub/new" }], total: 1 }),
+    });
+    assert.deepEqual(await driver.health(), { version: null });
+    const page = await driver.listUsers({ offset: 0, limit: 1 });
+    assert.equal(page.users[0]?.subscriptionUrl, `${BASE}/sub/new`);
+  });
+
+  it("never treats a missing link or the dashboard as a subscription", async () => {
+    for (const subscription_url of ["", null, undefined, "/", BASE, "file:///sub/x"]) {
+      const { driver } = panel({ "/api/user/by-username/u": () => json({ subscription_url }) });
+      await assert.rejects(driver.getUser("u"), /invalid subscription URL/);
+    }
+  });
+
+  it("keeps signed parameters and rejects broken JSON and HTML containing URLs", async () => {
+    const { driver } = panel({
+      "/sub/token/xray?key=a%2Bb": () => new Response("[{"),
+      "/sub/token/links?key=a%2Bb": () => new Response('<html><a href="https://example.org">home</a></html>'),
+      "/sub/token/links_base64?key=a%2Bb": () => new Response(Buffer.from("vless://u@a:443#One").toString("base64")),
+    });
+    assert.equal(await driver.readConfigs(`${BASE}/sub/token/?key=a%2Bb`), "vless://u@a:443#One");
+  });
+
+  it("stops on HWID rejection", async () => {
+    const { driver, asked } = panel({ "/sub/token/links": () => json({}, 403) });
+    await assert.rejects(driver.readLinks(`${BASE}/sub/token`), /HTTP 403/);
+    assert.deepEqual(asked, ["/sub/token/links"]);
+  });
+});

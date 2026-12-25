@@ -625,6 +625,10 @@ describe("The customer's link (/s/:token): the page and what it reads", () => {
 
     const apps = (await (await fetch(`${getBaseUrl()}${path}/apps`)).json()) as { name: string; platform: string; import_url?: string }[];
     assert.ok(apps.some((app) => app.name === "v2rayN" && app.platform === "windows"), "v2rayN for Windows");
+    const sing = apps.find((app) => app.name === "sing-box" && app.platform === "ios");
+    assert.equal(new URL(sing!.import_url!).searchParams.get("url"), subscription.link);
+    const clash = apps.find((app) => app.name === "Clash Verge Rev");
+    assert.equal(new URL(clash!.import_url!).searchParams.get("url"), `${subscription.link}/clash_meta`);
     const v2rayng = apps.find((app) => app.name === "v2rayNG");
     assert.equal(v2rayng?.import_url, `v2rayng://install-config?url=${encodeURIComponent(subscription.link)}`);
     assert.ok(apps.every((app) => !app.import_url || app.import_url.includes(subscription.link) || app.import_url.includes(encodeURIComponent(subscription.link))));

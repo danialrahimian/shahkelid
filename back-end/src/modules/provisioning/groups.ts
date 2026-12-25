@@ -3,7 +3,7 @@ import { sql } from "drizzle-orm";
 import logger from "../../libraries/logger";
 import type { Db } from "../../platform/db/client";
 import { groupIdsOfSubscription, panelsOfGroups } from "../groups/service";
-import { MISSING, SYNCED, isMade, membersOf, saveMember } from "../subscriptions/members";
+import { MISSING, SYNCED, isMade, memberFromPanel, membersOf, saveMember } from "../subscriptions/members";
 import { subscriptionPanels, subscriptions } from "../subscriptions/schema";
 import { driverFor } from "./drivers";
 
@@ -75,8 +75,8 @@ export const alignGroups = async (db: Db, subscriptionId: string) => {
       continue;
     }
     try {
-      await driverFor(member.panel).updateLimits(subscription!.panelUsername, { groupIds: wanted });
-      await saveMember(db, member, { groupIds: wanted });
+      const user = await driverFor(member.panel).updateLimits(subscription!.panelUsername, { groupIds: wanted });
+      await saveMember(db, member, { ...memberFromPanel(user), groupIds: user.groupIds });
     } catch (error) {
       logger.warn({ err: error, subscriptionId, panelId: member.panelId }, "A panel user's groups could not be set; the next sync tries again");
       await saveMember(db, member, { lastError: (error as Error).message.slice(0, 500) });

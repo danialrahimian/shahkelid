@@ -9,7 +9,6 @@ package pasarguard
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/danialrahimian/shahkelid/panel/internal/configs"
 )
 
 const timeout = 10 * time.Second
@@ -129,7 +130,10 @@ func New(baseURL string, credentials Credentials, httpClient *http.Client) *Clie
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: timeout}
 	}
-	return &Client{base: strings.TrimRight(baseURL, "/"), credentials: credentials, http: httpClient}
+	// The API key and password must never follow a redirect.
+	client := *httpClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &Client{base: strings.TrimRight(baseURL, "/"), credentials: credentials, http: &client}
 }
 
 // ------------------------------------------------------------- transport
@@ -189,12 +193,15 @@ func (c *Client) signIn(ctx context.Context) (string, error) {
 	if err := read(response, "sign in", &body); err != nil {
 		return "", err
 	}
+	if strings.TrimSpace(body.AccessToken) == "" {
+		return "", &Unavailable{Message: "sign in: missing access token"}
+	}
 	return body.AccessToken, nil
 }
 
 func (c *Client) authorized(ctx context.Context, method, path string, body any) (*http.Response, error) {
+	var token string
 	attempt := func() (*http.Response, error) {
-		token := ""
 		if c.credentials.Kind != "api_key" {
 			c.mu.Lock()
 			if c.token == "" {
@@ -214,7 +221,9 @@ func (c *Client) authorized(ctx context.Context, method, path string, body any) 
 	// An expired token: sign in again, once.
 	if err == nil && response.StatusCode == http.StatusUnauthorized && c.credentials.Kind != "api_key" {
 		c.mu.Lock()
-		c.token = ""
+		if c.token == token {
+			c.token = ""
+		}
 		c.mu.Unlock()
 		return attempt()
 	}
@@ -290,7 +299,7 @@ func parseDate(value string) *time.Time {
 	return nil
 }
 
-func (c *Client) toUser(raw rawUser) User {
+func (c *Client) toUser(raw rawUser) (User, error) {
 	user := User{
 		ID:                    raw.ID,
 		Username:              raw.Username,
@@ -316,13 +325,37 @@ func (c *Client) toUser(raw rawUser) User {
 	if raw.OnlineAt != nil {
 		user.OnlineAt = parseDate(*raw.OnlineAt)
 	}
-	// Relative when the panel has no subscription domain set.
-	if base, err := url.Parse(c.base + "/"); err == nil {
-		if ref, err := url.Parse(raw.SubscriptionURL); err == nil {
-			user.SubscriptionURL = base.ResolveReference(ref).String()
-		}
+	// An omitted subscription_url must never resolve to the panel dashboard.
+	base, err := url.Parse(c.base + "/")
+	if err != nil || strings.TrimSpace(raw.SubscriptionURL) == "" {
+		return User{}, &Unavailable{Message: "missing subscription URL"}
 	}
-	return user
+	ref, err := base.Parse(strings.TrimSpace(raw.SubscriptionURL))
+	if err != nil || ref.User != nil || ref.Hostname() == "" || (ref.Scheme != "https" && ref.Scheme != "http") ||
+		strings.Trim(ref.Path, "/") == "" || (ref.Host == base.Host && strings.TrimRight(ref.Path, "/") == strings.TrimRight(base.Path, "/")) {
+		return User{}, &Unavailable{Message: "invalid subscription URL"}
+	}
+	ref.Fragment = ""
+	user.SubscriptionURL = ref.String()
+	return user, nil
+}
+
+// SubscriptionTarget appends a format before any query, preserving signed parameters.
+func SubscriptionTarget(raw, suffix, query string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || strings.Trim(u.Path, "/") == "" {
+		return "", &Unavailable{Message: "invalid subscription URL"}
+	}
+	u.Fragment = ""
+	u.RawPath = strings.TrimRight(u.EscapedPath(), "/") + suffix
+	u.Path, _ = url.PathUnescape(u.RawPath)
+	if query != "" {
+		if u.RawQuery != "" {
+			u.RawQuery += "&"
+		}
+		u.RawQuery += query
+	}
+	return u.String(), nil
 }
 
 func userPath(username, suffix string) string {
@@ -344,7 +377,10 @@ func (c *Client) FindUser(ctx context.Context, username string) (*User, error) {
 	if err := read(response, "read the user", &raw); err != nil {
 		return nil, err
 	}
-	user := c.toUser(raw)
+	user, err := c.toUser(raw)
+	if err != nil {
+		return nil, err
+	}
 	return &user, nil
 }
 
@@ -382,7 +418,7 @@ func (c *Client) CreateUser(ctx context.Context, user NewUser) (User, error) {
 	if err := read(response, "create the user", &raw); err != nil {
 		return User{}, err
 	}
-	return c.toUser(raw), nil
+	return c.toUser(raw)
 }
 
 // UpdateLimits sets what the change says on a user.
@@ -419,7 +455,7 @@ func (c *Client) UpdateLimits(ctx context.Context, username string, change Chang
 	if err := read(response, "change the user", &raw); err != nil {
 		return User{}, err
 	}
-	return c.toUser(raw), nil
+	return c.toUser(raw)
 }
 
 // SetEnabled switches a user on or off.
@@ -432,12 +468,13 @@ func (c *Client) SetEnabled(ctx context.Context, username string, enabled bool) 
 	if err := read(response, "enable", &raw); err != nil {
 		return User{}, err
 	}
-	return c.toUser(raw), nil
+	return c.toUser(raw)
 }
 
 // ListUsers reads one page of the users this account can see.
 func (c *Client) ListUsers(ctx context.Context, offset, limit int) ([]User, int, error) {
-	query := url.Values{"offset": {fmt.Sprint(offset)}, "limit": {fmt.Sprint(limit)}}
+	// PasarGuard defaults load_sub to false, leaving subscription_url empty.
+	query := url.Values{"offset": {fmt.Sprint(offset)}, "limit": {fmt.Sprint(limit)}, "load_sub": {"true"}, "sort": {"username"}}
 	response, err := c.authorized(ctx, http.MethodGet, "/api/users?"+query.Encode(), nil)
 	if err != nil {
 		return nil, 0, err
@@ -449,9 +486,15 @@ func (c *Client) ListUsers(ctx context.Context, offset, limit int) ([]User, int,
 	if err := read(response, "list users", &body); err != nil {
 		return nil, 0, err
 	}
+	if body.Users == nil || body.Total < len(body.Users) {
+		return nil, 0, &Unavailable{Message: "invalid users page"}
+	}
 	users := make([]User, len(body.Users))
 	for i, raw := range body.Users {
-		users[i] = c.toUser(raw)
+		users[i], err = c.toUser(raw)
+		if err != nil {
+			return nil, 0, err
+		}
 	}
 	return users, body.Total, nil
 }
@@ -500,87 +543,72 @@ func (c *Client) ListGroups(ctx context.Context) ([]Group, error) {
 	return groups, nil
 }
 
-// ReadLinks reads a user's configs as links (one per line) from their
-// subscription link: the plain list, else the base64 one, else what a links
-// app is given (the panel may have switched formats off).
-func (c *Client) ReadLinks(ctx context.Context, subscriptionURL string) (string, error) {
-	bare := strings.TrimRight(subscriptionURL, "/")
-	tries := []struct {
-		url       string
-		userAgent string
-	}{{bare + "/links", ""}, {bare + "/links_base64", ""}, {bare, "v2rayNG/1.9.0"}}
-	var last error
-	for _, try := range tries {
-		requestCtx, cancel := context.WithTimeout(ctx, timeout)
-		request, err := http.NewRequestWithContext(requestCtx, http.MethodGet, try.url, nil)
-		if err != nil {
-			cancel()
-			return "", err
-		}
-		if try.userAgent != "" {
-			request.Header.Set("user-agent", try.userAgent)
-		}
-		response, err := c.http.Do(request)
-		if err != nil {
-			cancel()
-			return "", &Unavailable{Message: "could not read a subscription link: " + err.Error()}
-		}
-		data, _ := io.ReadAll(io.LimitReader(response.Body, 16<<20))
-		response.Body.Close()
-		cancel()
-		text := string(data)
-		if response.StatusCode >= 200 && response.StatusCode < 300 {
-			links := text
-			if decoded := DecodeBase64Links(text); decoded != "" {
-				links = decoded
-			}
-			if strings.Contains(links, "://") || strings.TrimSpace(text) == "" {
-				return links, nil
-			}
-		}
-		if len(text) > 200 {
-			text = text[:200]
-		}
-		last = &Rejected{Status: response.StatusCode, Message: fmt.Sprintf("read a subscription link: HTTP %d %s", response.StatusCode, text)}
-	}
-	return "", last
-}
-
-// ReadConfigs reads a user's configs for the shop to read its hosts from:
-// PasarGuard's Xray JSON, which carries every host whatever its transport,
-// else (the format switched off) the list of links.
-func (c *Client) ReadConfigs(ctx context.Context, subscriptionURL string) (string, error) {
-	requestCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	request, err := http.NewRequestWithContext(requestCtx, http.MethodGet, strings.TrimRight(subscriptionURL, "/")+"/xray", nil)
+// readSubscription fetches only public formats, without API credentials.
+func (c *Client) readSubscription(ctx context.Context, raw, suffix, agent string) (string, error) {
+	target, err := SubscriptionTarget(raw, suffix, "")
 	if err != nil {
 		return "", err
 	}
-	response, err := c.http.Do(request)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return "", &Unavailable{Message: "could not read a subscription link: " + err.Error()}
+		return "", &Unavailable{Message: "invalid subscription URL"}
 	}
-	data, _ := io.ReadAll(io.LimitReader(response.Body, 16<<20))
-	response.Body.Close()
-	if response.StatusCode >= 200 && response.StatusCode < 300 && strings.HasPrefix(strings.TrimSpace(string(data)), "[") {
-		return string(data), nil
+	if agent != "" {
+		req.Header.Set("user-agent", agent)
 	}
-	return c.ReadLinks(ctx, subscriptionURL)
+	res, err := c.http.Do(req)
+	if err != nil {
+		return "", &Unavailable{Message: "could not read a subscription link"}
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		message := fmt.Sprintf("read a subscription link: HTTP %d", res.StatusCode)
+		if res.StatusCode >= 500 || res.StatusCode == 429 || res.StatusCode == 408 {
+			return "", &Unavailable{Message: message}
+		}
+		return "", &Rejected{Status: res.StatusCode, Message: message}
+	}
+	const max = 16 << 20
+	data, err := io.ReadAll(io.LimitReader(res.Body, max+1))
+	if err != nil || len(data) > max {
+		return "", &Unavailable{Message: "incomplete subscription response"}
+	}
+	return string(data), nil
 }
 
-// DecodeBase64Links decodes a base64 list of links, or gives "" when the
-// text is not one.
-func DecodeBase64Links(text string) string {
-	compact := strings.Join(strings.Fields(text), "")
-	if compact == "" {
-		return ""
-	}
-	for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
-		if decoded, err := encoding.DecodeString(compact); err == nil && strings.Contains(string(decoded), "://") {
-			return string(decoded)
+func canFallback(err error) bool {
+	status, ok := IsRejected(err)
+	return err == nil || ok && (status == 406 || status == 404)
+}
+
+// ReadLinks tries the manual formats before requesting the automatic one.
+func (c *Client) ReadLinks(ctx context.Context, subscriptionURL string) (string, error) {
+	for _, try := range []struct{ suffix, agent string }{{"/links", ""}, {"/links_base64", ""}, {"", "v2rayNG/1.9.0"}} {
+		body, err := c.readSubscription(ctx, subscriptionURL, try.suffix, try.agent)
+		if !canFallback(err) {
+			return "", err
+		}
+		if err == nil {
+			if links, ok := configs.PlainLinks(body); ok {
+				return links, nil
+			}
 		}
 	}
-	return ""
+	return "", &Unavailable{Message: "no readable subscription links"}
+}
+
+// ReadConfigs prefers Xray because it carries transports that links may omit.
+func (c *Client) ReadConfigs(ctx context.Context, subscriptionURL string) (string, error) {
+	body, err := c.readSubscription(ctx, subscriptionURL, "/xray", "")
+	if !canFallback(err) {
+		return "", err
+	}
+	if err == nil && strings.HasPrefix(strings.TrimSpace(body), "[") && configs.Count(body) > 0 {
+		return body, nil
+	}
+	return c.ReadLinks(ctx, subscriptionURL)
 }
 
 func orDefault(value, fallback string) string {

@@ -23,6 +23,7 @@ package link
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,6 +39,7 @@ import (
 	"time"
 
 	"github.com/danialrahimian/shahkelid/panel/internal/configs"
+	"github.com/danialrahimian/shahkelid/panel/internal/pasarguard"
 	"github.com/danialrahimian/shahkelid/panel/internal/store"
 )
 
@@ -49,7 +51,7 @@ type Handler struct {
 	AppURL string
 	// PublicURL makes the shop's link when a panel names no subscription domain.
 	PublicURL string
-	// HTTP asks the panels' links; nil: a client with a ten-second timeout.
+	// HTTP asks the panels' links; nil: a client with a twenty-second timeout.
 	HTTP *http.Client
 	// Limit is how many requests one address may make a minute for one
 	// link (0: 120). An address may ask for ten times that across links:
@@ -86,6 +88,7 @@ var forwarded = []string{"user-agent", "accept", "x-hwid", "x-device-os", "x-ver
 var notPassed = map[string]bool{
 	"connection": true, "keep-alive": true, "transfer-encoding": true, "te": true, "trailer": true, "upgrade": true,
 	"proxy-authenticate": true, "proxy-connection": true, "content-length": true, "content-encoding": true,
+	"etag": true, "last-modified": true, "expires": true, "location": true, "content-md5": true, "digest": true,
 	"date": true, "server": true, "set-cookie": true, "alt-svc": true, "strict-transport-security": true, "via": true,
 }
 
@@ -106,8 +109,19 @@ func (h *Handler) setup() {
 		h.limiter = newLimiter(h.Limit, time.Minute, h.Now)
 		h.shared = newLimiter(10*h.Limit, time.Minute, h.Now)
 		h.recall = newRecall(64<<20, time.Hour, h.Now)
-		if target, err := url.Parse(h.AppURL); err == nil {
-			h.proxy = httputil.NewSingleHostReverseProxy(target)
+		if target, err := url.Parse(h.AppURL); err == nil && target.Host != "" {
+			// Express trusts one hop. Appending Caddy's IP would put every
+			// browser in a single rate-limit bucket. Caddy sets the client IP.
+			h.proxy = &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
+				pr.SetURL(target)
+				pr.Out.Host = pr.In.Host
+				if pr.In.Header.Get("X-Forwarded-For") != "" {
+					pr.Out.Header.Set("X-Forwarded-For", clientAddress(pr.In))
+				}
+				if pr.In.Header.Get("X-Forwarded-Proto") == "https" {
+					pr.Out.Header.Set("X-Forwarded-Proto", "https")
+				}
+			}}
 		}
 	})
 }
@@ -121,6 +135,7 @@ func notFound(w http.ResponseWriter) {
 // ServeHTTP serves /s/{token} and /s/{token}/{part}.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.setup()
+	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -232,23 +247,40 @@ type answer struct {
 	body     []byte
 }
 
-// ask asks every panel's link at once. A panel that does not answer is left
-// out: the customer still gets the others' configs. Each is asked as the
-// app asked: the same part, method and headers, so the panel answers
-// exactly as it would answer the app on its own link; but for the shop's
-// page asking for the list of links (linksOf).
-func (h *Handler) ask(ctx context.Context, r *http.Request, panels []store.LinkPanel, suffix string) []answer {
-	answers := make([]answer, len(panels))
+// Ask each panel independently. A stale token can be repaired immediately
+// without waiting for the next fleet sync. Never retry a device refusal.
+func (h *Handler) ask(ctx context.Context, r *http.Request, sub store.LinkSubscription, token, suffix string) []answer {
+	answers := make([]answer, len(sub.Panels))
 	var wg sync.WaitGroup
-	for i, p := range panels {
+	for i, p := range sub.Panels {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if suffix == "/links" {
-				answers[i] = h.linksOf(ctx, r, p)
-				return
+			get := func() *answer {
+				if suffix == "/links" || suffix == "/links_base64" {
+					return h.linksOf(ctx, r, p, suffix)
+				}
+				a := h.fetch(ctx, r, p, suffix, "")
+				if a != nil && a.response.StatusCode == 405 && r.Method == http.MethodHead && suffix == "" {
+					fallback := r.Clone(ctx)
+					fallback.Method = http.MethodGet
+					a = h.fetch(ctx, fallback, p, suffix, "")
+				}
+				return a
 			}
-			if a := h.fetch(ctx, r, p, suffix, ""); a != nil {
+			var a *answer
+			_, invalid := pasarguard.SubscriptionTarget(p.URL, "", "")
+			broken := invalid != nil || strings.TrimRight(p.URL, "/") == strings.TrimRight(p.BaseURL, "/")
+			if !broken {
+				a = get()
+			}
+			if broken || (a != nil && (a.response.StatusCode == 404 || a.response.StatusCode == 410)) {
+				if fresh := h.repair(ctx, sub, token, p); fresh != "" {
+					p.URL = fresh
+					a = get()
+				}
+			}
+			if a != nil {
 				answers[i] = *a
 			}
 		}()
@@ -257,12 +289,34 @@ func (h *Handler) ask(ctx context.Context, r *http.Request, panels []store.LinkP
 	return answers
 }
 
+func (h *Handler) repair(ctx context.Context, sub store.LinkSubscription, token string, p store.LinkPanel) string {
+	if p.UserID == nil || h.Catalog == nil || h.Catalog.Panels == nil {
+		return ""
+	}
+	row, err := h.Store.FindPanel(ctx, p.PanelID)
+	if err != nil {
+		return ""
+	}
+	client, err := h.Catalog.Panels(row)
+	if err != nil {
+		return ""
+	}
+	user, err := client.FindUser(ctx, sub.Username)
+	if err != nil || user == nil || user.ID != *p.UserID || user.Username != sub.Username || user.SubscriptionURL == p.URL {
+		return ""
+	}
+	if ok, err := h.Store.RepairLink(ctx, sub.ID, token, p, user.SubscriptionURL); err != nil || !ok {
+		return ""
+	}
+	return user.SubscriptionURL
+}
+
 // fetch asks one panel's link once, with the app's headers; userAgent, if
 // given, in place of the app's.
 func (h *Handler) fetch(ctx context.Context, r *http.Request, p store.LinkPanel, suffix, userAgent string) *answer {
-	target := strings.TrimRight(p.URL, "/") + suffix
-	if r.URL.RawQuery != "" {
-		target += "?" + r.URL.RawQuery
+	target, err := pasarguard.SubscriptionTarget(p.URL, suffix, r.URL.RawQuery)
+	if err != nil {
+		return nil
 	}
 	// PasarGuard answers HEAD on the link itself only; a part is asked with GET.
 	method := http.MethodGet
@@ -282,16 +336,25 @@ func (h *Handler) fetch(ctx context.Context, r *http.Request, p store.LinkPanel,
 		request.Header.Set("user-agent", userAgent)
 		request.Header.Del("accept")
 	}
-	key := method + " " + target + " " + request.Header.Get("user-agent")
+	// A cached answer is valid only for the same shop token, panel, status,
+	// format and device. Never mix the panel's HWID decisions.
+	key := strings.Join([]string{p.PanelID, p.Status, method, r.URL.Path, target}, "\x00")
+	for _, name := range forwarded {
+		key += "\x00" + request.Header.Get(name)
+	}
 	a, err := h.do(request, p)
 	switch {
 	case err == nil && a.response.StatusCode < 500:
-		if a.response.StatusCode >= 200 && a.response.StatusCode < 300 && method == http.MethodGet {
-			h.recall.put(key, a)
+		if method == http.MethodGet {
+			if a.response.StatusCode == 200 && len(a.body) > 0 {
+				h.recall.put(key, a)
+			} else {
+				h.recall.forget(key)
+			}
 		}
 		return a
 	case err != nil:
-		h.Log.Warn("subscription link: a panel did not answer", "panel", p.PanelID, "err", err)
+		h.Log.Warn("subscription link: a panel did not answer", "panel", p.PanelID)
 	default:
 		h.Log.Warn("subscription link: a panel failed", "panel", p.PanelID, "status", a.response.StatusCode)
 	}
@@ -310,67 +373,63 @@ func (h *Handler) do(request *http.Request, p store.LinkPanel) (*answer, error) 
 	if err != nil {
 		return nil, err
 	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, 32<<20))
+	const maxBody = 32 << 20
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxBody+1))
 	response.Body.Close()
 	if err != nil {
 		return nil, err
 	}
+	if len(body) > maxBody || response.StatusCode >= 300 && response.StatusCode < 400 ||
+		response.StatusCode > 200 && response.StatusCode < 300 || (response.StatusCode == 200 && (strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "text/html") || strings.HasPrefix(strings.TrimSpace(string(body)), "<"))) {
+		return nil, errors.New("invalid subscription response")
+	}
 	return &answer{panel: p, response: response, body: body}, nil
 }
 
-// linksOf gives a panel's configs as a plain list of links, for the shop's
-// page (its Configs tab and "copy all"): the panel's "links" format; where
-// its admin switched that off, "links_base64"; else the link itself as a
-// links app is given it (PasarGuard's catch-all rule). An answer that is not
-// a list of links (another format, or the page a proxy in front of the
-// panel shows browsers) is never taken for one.
-func (h *Handler) linksOf(ctx context.Context, r *http.Request, p store.LinkPanel) answer {
-	tries := []struct{ suffix, userAgent string }{
-		{"/links", ""}, {"/links_base64", ""}, {"", "v2rayNG/1.8.0"}, {"", "ShahKelid/1"},
+// Prefer the requested format. Most updates need only one request.
+// Fallbacks share a deadline and stop on a refusal, including HWID limits.
+func (h *Handler) linksOf(ctx context.Context, r *http.Request, p store.LinkPanel, suffix string) *answer {
+	other := "/links_base64"
+	if suffix == other {
+		other = "/links"
 	}
-	// All at once: the first in this order that gives links is taken, and
-	// the slowest way to the panel is one answer, not four.
-	got := make([]*answer, len(tries))
-	var wg sync.WaitGroup
-	for i, try := range tries {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			got[i] = h.fetch(ctx, r, p, try.suffix, try.userAgent)
-		}()
-	}
-	wg.Wait()
 	var last *answer
-	var why []string
-	for i, a := range got {
+	for _, try := range []struct{ suffix, agent string }{{suffix, ""}, {other, ""}, {"", "v2rayNG/1.8.0"}, {"", "ShahKelid/1"}} {
+		if ctx.Err() != nil {
+			break
+		}
+		a := h.fetch(ctx, r, p, try.suffix, try.agent)
 		if a == nil {
-			why = append(why, tries[i].suffix+tries[i].userAgent+": no answer")
 			continue
 		}
-		if a.response.StatusCode >= 200 && a.response.StatusCode < 300 {
+		switch a.response.StatusCode {
+		case 200:
 			if text, ok := configs.PlainLinks(string(a.body)); ok {
+				if suffix == "/links_base64" {
+					text = base64.StdEncoding.EncodeToString([]byte(text))
+				}
 				a.body = []byte(text)
 				a.response.Header.Set("content-type", "text/plain; charset=utf-8")
-				return *a
+				return a
 			}
-			why = append(why, fmt.Sprintf("%s%s: not a list of links (%s)", tries[i].suffix, tries[i].userAgent, a.response.Header.Get("content-type")))
-		} else {
-			why = append(why, fmt.Sprintf("%s%s: HTTP %d", tries[i].suffix, tries[i].userAgent, a.response.StatusCode))
-		}
-		if last == nil {
+		case 406, 404:
 			last = a
+		default:
+			return a
 		}
 	}
-	h.Log.Warn("subscription link: no list of links from a panel for the page", "panel", p.PanelID, "tries", strings.Join(why, "; "))
-	if last == nil {
-		return answer{}
+	return last
+}
+
+func usageHeader(sub store.LinkSubscription) string {
+	total, expire := int64(0), int64(0)
+	if sub.DataLimitBytes != nil {
+		total = *sub.DataLimitBytes
 	}
-	if last.response.StatusCode >= 200 && last.response.StatusCode < 300 {
-		// Something answered, but with no links: none, rather than its page.
-		last.body = nil
-		last.response.Header.Set("content-type", "text/plain; charset=utf-8")
+	if sub.ExpiresAt != nil {
+		expire = sub.ExpiresAt.Unix()
 	}
-	return *last
+	return fmt.Sprintf("upload=0; download=%d; total=%d; expire=%d", sub.UsedBytes, total, expire)
 }
 
 func (h *Handler) serveConfigs(ctx context.Context, w http.ResponseWriter, r *http.Request, sub store.LinkSubscription, token, part string) {
@@ -378,7 +437,9 @@ func (h *Handler) serveConfigs(ctx context.Context, w http.ResponseWriter, r *ht
 	if part != "" {
 		suffix = "/" + part
 	}
-	answers := h.ask(ctx, r, sub.Panels, suffix)
+	fetchCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	answers := h.ask(fetchCtx, r, sub, token, suffix)
 
 	var reached, good []answer
 	for _, a := range answers {
@@ -386,13 +447,30 @@ func (h *Handler) serveConfigs(ctx context.Context, w http.ResponseWriter, r *ht
 			continue
 		}
 		reached = append(reached, a)
-		if a.response.StatusCode >= 200 && a.response.StatusCode < 300 {
+		if a.response.StatusCode == 200 {
 			good = append(good, a)
 		}
 	}
 	if len(reached) == 0 {
 		http.Error(w, "The service is temporarily unavailable", http.StatusBadGateway)
 		return
+	}
+	if r.Method == http.MethodGet && shaped[part] {
+		if part == "" {
+			good = h.compatible(fetchCtx, r, good)
+		} else if want, check := explicitFormats[part]; check {
+			usable := good[:0]
+			for _, a := range good {
+				if configs.Detect(string(a.body)) == want {
+					usable = append(usable, a)
+				}
+			}
+			if len(good) > 0 && len(usable) == 0 {
+				http.Error(w, "Invalid panel response", http.StatusBadGateway)
+				return
+			}
+			good = usable
+		}
 	}
 	upstream := reached[0]
 	if len(good) > 0 {
@@ -416,21 +494,29 @@ func (h *Handler) serveConfigs(ctx context.Context, w http.ResponseWriter, r *ht
 	// One volume across the panels: the app is told the whole, not one panel's share.
 	userinfo := ""
 	if len(sub.Panels) > 1 {
-		total, expire := int64(0), int64(0)
-		if sub.DataLimitBytes != nil {
-			total = *sub.DataLimitBytes
-		}
-		if sub.ExpiresAt != nil {
-			expire = sub.ExpiresAt.Unix()
-		}
-		userinfo = fmt.Sprintf("upload=0; download=%d; total=%d; expire=%d", sub.UsedBytes, total, expire)
+		userinfo = usageHeader(sub)
 		header.Set("subscription-userinfo", userinfo)
 	}
 	// The panel names its own address here; the customer's page is the shop's link.
 	header.Set("profile-web-page-url", ours)
 	header.Set("cache-control", "no-store")
-	if len(good) > 1 {
+	if len(good) > 1 && part != "wireguard" {
 		header.Del("content-disposition")
+	}
+	if len(good) > 0 && shaped[part] {
+		if header.Get("profile-update-interval") == "" && !strings.HasPrefix(header.Get("content-type"), "application/zip") {
+			for key, value := range configs.HeaderLines(string(upstream.body)) {
+				if header.Get(key) == "" {
+					header.Set(key, string(swapLink(value, upstream.panel.URL, ours)))
+				}
+			}
+			if header.Get("profile-update-interval") == "" {
+				header.Set("profile-update-interval", "12")
+			}
+		}
+		if header.Get("subscription-userinfo") == "" {
+			header.Set("subscription-userinfo", usageHeader(sub))
+		}
 	}
 
 	if r.Method == http.MethodHead {
@@ -438,22 +524,34 @@ func (h *Handler) serveConfigs(ctx context.Context, w http.ResponseWriter, r *ht
 		return
 	}
 	if len(good) == 0 {
-		w.WriteHeader(upstream.response.StatusCode)
-		_, _ = w.Write(swapLink(string(upstream.body), upstream.panel.URL, ours))
+		header.Del("content-disposition")
+		header.Del("content-type")
+		http.Error(w, http.StatusText(upstream.response.StatusCode), upstream.response.StatusCode)
 		return
 	}
 
+	// WireGuard is a ZIP archive, never run text substitution on its bytes.
+	archive := part == "wireguard" || strings.HasPrefix(header.Get("Content-Type"), "application/zip")
 	bodies := make([]string, len(good))
 	panelIDs := make([]string, len(good))
 	for i, a := range good {
-		bodies[i] = string(swapLink(string(a.body), a.panel.URL, ours))
+		bodies[i] = string(a.body)
+		if !archive {
+			bodies[i] = string(swapLink(bodies[i], a.panel.URL, ours))
+		}
 		panelIDs[i] = a.panel.PanelID
 	}
 
 	var out string
+	ok := true
 	switch {
+	case archive:
+		out, ok = h.shape(ctx, sub, bodies, panelIDs)
+	case part == "raw":
+		out, ok = h.rawProfile(ctx, sub, bodies, panelIDs, ours, userinfo)
 	case shaped[part]:
-		out = h.shape(ctx, sub, bodies, panelIDs)
+		out, ok = h.shape(ctx, sub, bodies, panelIDs)
+		out = configs.SetHeaderLine(out, "profile-web-page-url", ours)
 		if userinfo != "" {
 			// Where the panel writes its headers into the body too ("header placement").
 			out = configs.SetHeaderLine(out, "subscription-userinfo", userinfo)
@@ -466,52 +564,47 @@ func (h *Handler) serveConfigs(ctx context.Context, w http.ResponseWriter, r *ht
 	default:
 		out = bodies[0]
 	}
+	if !ok {
+		header.Del("content-disposition")
+		header.Del("content-type")
+		http.Error(w, "Subscription temporarily unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	w.WriteHeader(upstream.response.StatusCode)
 	_, _ = io.WriteString(w, out)
 }
 
-// shape gives the configs as the customer's groups say: picked, named, in
-// order; or, for a subscription without groups or an answer in no format
-// read here, as the panels gave them.
-func (h *Handler) shape(ctx context.Context, sub store.LinkSubscription, bodies, panelIDs []string) string {
+// Apply group rules before serving configs. A failed catalog read must
+// never turn a restricted selection into all the panel's hosts.
+func (h *Handler) shape(ctx context.Context, sub store.LinkSubscription, bodies, panelIDs []string) (string, bool) {
 	plans, usernames, err := h.plans(ctx, sub.ID, panelIDs)
 	if err != nil {
-		h.Log.Warn("subscription link: the groups could not be read; the panels' answers are given as they are", "err", err)
+		h.Log.Warn("subscription groups unavailable", "err", err)
+		return "", false
 	}
-	if plans != nil {
-		totals := configs.Totals{Username: sub.Username, Status: sub.Status, UsedBytes: sub.UsedBytes,
-			DataLimitBytes: sub.DataLimitBytes, ExpiresAt: sub.ExpiresAt, OnHoldDurationSeconds: sub.OnHoldDurationSeconds}
-		names := append([]string{sub.Username}, usernames...)
-		if shaped, _, ok := configs.Shape(bodies, plans, totals, h.Now(), names); ok {
-			if configs.Count(shaped) == 0 {
-				h.Log.Warn("subscription link: no configs to give", "subscription", sub.ID, "status", sub.Status,
-					"explain", configs.Explain(bodies, plans, names))
-			}
-			return shaped
-		}
-		// Given as the panels gave them; said why, for whoever reads the log
-		// (not for an answer in a format not read here, such as WireGuard's).
-		readable := true
-		for _, body := range bodies {
-			readable = readable && configs.Count(body) >= 0
-		}
-		if readable {
-			h.Log.Warn("subscription link: the configs could not be shaped by the groups; given as the panels gave them",
-				"subscription", sub.ID, "explain", configs.Explain(bodies, plans, names))
-		}
+	if plans == nil {
+		return configs.Merge(bodies), true
 	}
-	if len(bodies) == 1 {
-		return bodies[0]
+	totals := configs.Totals{Username: sub.Username, Status: sub.Status, UsedBytes: sub.UsedBytes,
+		DataLimitBytes: sub.DataLimitBytes, ExpiresAt: sub.ExpiresAt, OnHoldDurationSeconds: sub.OnHoldDurationSeconds}
+	names := append([]string{sub.Username}, usernames...)
+	result, _, ok := configs.Shape(bodies, plans, totals, h.Now(), names)
+	if !ok {
+		h.Log.Warn("subscription format or host selection unavailable", "subscription", sub.ID)
+		return "", false
 	}
-	return configs.Merge(bodies)
+	return result, true
 }
 
 // swapLink puts the shop's link in place of the panel's, plain and
 // URL-encoded, with or without a trailing slash; in a base64 list of
 // links too, where the panel may write its headers.
 func swapLink(body, panelURL, ours string) []byte {
-	bare := strings.TrimRight(panelURL, "/")
+	bare, _, _ := strings.Cut(panelURL, "?")
+	bare = strings.TrimRight(bare, "/")
 	replacer := strings.NewReplacer(
+		panelURL, ours,
+		url.QueryEscape(panelURL), url.QueryEscape(ours),
 		bare+"/", ours+"/",
 		bare, ours,
 		url.QueryEscape(bare+"/"), url.QueryEscape(ours+"/"),

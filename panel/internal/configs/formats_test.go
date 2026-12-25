@@ -1,8 +1,11 @@
 package configs
 
 import (
+	"archive/zip"
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -183,5 +186,69 @@ func TestNoneRecognisedIsNotAnEmptyLink(t *testing.T) {
 	got, _, ok := Shape([]string{b64(l("DE-1"))}, []Plan{plan(deHosts, map[string]Wanted{}, false)}, totals, now, nil)
 	if !ok || len(linkNames(t, got)) != 0 {
 		t.Fatalf("nothing picked gives nothing: %q", got)
+	}
+}
+
+func TestLegacyProfilesKeepBothPanelsAndUniqueTags(t *testing.T) {
+	a := `{"outbounds":[{"type":"selector","tag":"Select","outbounds":["DE"]},{"type":"vless","tag":"DE"}]}`
+	b := `{"outbounds":[{"type":"vless","tag":"DE"},{"type":"vless","tag":"DE 2"},{"type":"vless","tag":"Select"}]}`
+	merged := Merge([]string{a, b})
+	var profile struct {
+		Outbounds []struct {
+			Tag       string
+			Outbounds []string
+		}
+	}
+	if err := json.Unmarshal([]byte(merged), &profile); err != nil {
+		t.Fatal(err)
+	}
+	if len(profile.Outbounds) != 5 || strings.Join(profile.Outbounds[0].Outbounds, ",") != "DE,DE 2,DE 2 2,Select 2" {
+		t.Fatal(merged)
+	}
+}
+
+func TestMergeWireGuardArchives(t *testing.T) {
+	var bodies []string
+	for _, key := range []string{"first", "second"} {
+		var buf bytes.Buffer
+		w := zip.NewWriter(&buf)
+		f, err := w.Create("Germany.conf")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(f, key); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		bodies = append(bodies, buf.String())
+	}
+	out := Merge(bodies)
+	reader, err := zip.NewReader(strings.NewReader(out), int64(len(out)))
+	if err != nil || len(reader.File) != 2 {
+		t.Fatalf("merge: %v", err)
+	}
+	for i, name := range []string{"Germany.conf", "Germany-2.conf"} {
+		file := reader.File[i]
+		r, err := file.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(r)
+		r.Close()
+		if err != nil || file.Name != name || string(data) != []string{"first", "second"}[i] {
+			t.Fatalf("%s: %v", file.Name, err)
+		}
+	}
+}
+
+func TestHeaderPlacement(t *testing.T) {
+	body := "#profile-update-interval: 3\n#subscription-userinfo: upload=0; total=45\n#Set-Cookie: never\nvless://u@a#A"
+	for _, text := range []string{body, base64.StdEncoding.EncodeToString([]byte(body))} {
+		got := HeaderLines(text)
+		if len(got) != 2 || got["profile-update-interval"] != "3" || got["subscription-userinfo"] != "upload=0; total=45" {
+			t.Fatal(got)
+		}
 	}
 }

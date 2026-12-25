@@ -58,16 +58,17 @@ func TestLimiter(t *testing.T) {
 // ------------------------------------------------------------ the link
 
 type world struct {
-	t       *testing.T
-	s       *store.Store
-	panel   *fakepanel.Panel
-	panelID string
-	plan    string
-	group   string
-	server  *httptest.Server
-	node    *httptest.Server
-	catalog *Catalog
-	nodeHit string
+	t          *testing.T
+	s          *store.Store
+	panel      *fakepanel.Panel
+	panelID    string
+	plan       string
+	group      string
+	server     *httptest.Server
+	node       *httptest.Server
+	catalog    *Catalog
+	nodeHit    string
+	nodeClient string
 }
 
 func newWorld(t *testing.T) *world {
@@ -79,6 +80,7 @@ func newWorld(t *testing.T) *world {
 	w.group = testdb.Group(t, w.s, "Germany", testdb.Source{PanelID: w.panelID, PanelGroupID: 2, AllHosts: true})
 	w.node = httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		w.nodeHit = r.URL.Path
+		w.nodeClient = r.Header.Get("X-Forwarded-For")
 		_, _ = io.WriteString(rw, "from node")
 	}))
 	t.Cleanup(w.node.Close)
@@ -97,7 +99,7 @@ func (w *world) customer(groups ...int64) (token, username string) {
 		groups = []int64{2}
 	}
 	id, username := testdb.Subscription(w.t, w.s, testdb.Sub{PlanID: w.plan, Limit: ptr(50 * gb), Groups: []string{w.group}, Copies: []testdb.Copy{
-		{PanelID: w.panelID, PanelUserID: ptr(int64(1)), Status: "active", Limit: ptr(50 * gb), GroupIDs: groups},
+		{PanelID: w.panelID, PanelUserID: ptr(int64(900)), Status: "active", Limit: ptr(50 * gb), GroupIDs: groups},
 	}})
 	w.panel.Mu.Lock()
 	user := &fakepanel.User{ID: 900, Username: username, Status: "active", DataLimit: 50 * gb, GroupIDs: groups, Token: "cust" + username}
@@ -304,10 +306,10 @@ func TestEveryFormatByName(t *testing.T) {
 	w := newWorld(t)
 	token, _ := w.customer()
 	w.setHost(w.hostID(2, "🇩🇪 DE-2"), false, ptr("Fast"), nil)
-	for _, part := range []string{"links", "links_base64", "xray"} {
+	for _, part := range []string{"links", "links_base64", "xray", "sing_box", "clash", "clash_meta"} {
 		response, body := w.get("/s/"+token+"/"+part, "curl/8")
 		shown := body
-		if part != "xray" {
+		if part == "links" || part == "links_base64" {
 			shown = strings.Join(names(t, body), ",")
 		}
 		if response.StatusCode != 200 || !strings.Contains(shown, "Fast") {
@@ -385,7 +387,10 @@ func TestThePageIsTheShops(t *testing.T) {
 	token, _ := w.customer()
 
 	_, page := w.get("/s/"+token, "Mozilla/5.0", "accept", "text/html")
-	_, info := w.get("/s/"+token+"/info", oldV2rayNG)
+	_, info := w.get("/s/"+token+"/info", oldV2rayNG, "X-Forwarded-For", "192.0.2.42")
+	if w.nodeClient != "192.0.2.42" {
+		t.Fatalf("Express saw %q", w.nodeClient)
+	}
 	if page != "from node" || info != "from node" || w.nodeHit != "/s/"+token+"/info" {
 		t.Fatalf("page %q info %q hit %q", page, info, w.nodeHit)
 	}
@@ -647,6 +652,28 @@ func TestTwoPanelsOneListAndTheWholeVolume(t *testing.T) {
 		t.Fatalf("the whole volume, not one panel's share: %q", got)
 	}
 
+	// Different automatic rules on each panel should not drop either one.
+	w.panel.Mu.Lock()
+	w.panel.CustomJSON = true
+	w.panel.Mu.Unlock()
+	response, body = w.get("/s/"+token, "v2rayNG/1.9.45")
+	if response.StatusCode != 200 || configs.Count(body) != 3 || configs.Detect(body) != configs.XrayJSON {
+		t.Fatalf("mixed defaults: %d %s", response.StatusCode, body)
+	}
+	w.panel.Mu.Lock()
+	w.panel.CustomJSON = false
+	w.panel.Mu.Unlock()
+	other.Mu.Lock()
+	other.CustomJSON = true
+	other.Mu.Unlock()
+	response, body = w.get("/s/"+token, "Happ/1.70")
+	if response.StatusCode != 200 || configs.Count(body) != 3 || configs.Detect(body) != configs.Links {
+		t.Fatalf("links as primary: %d %s", response.StatusCode, body)
+	}
+	other.Mu.Lock()
+	other.CustomJSON = false
+	other.Mu.Unlock()
+
 	other.Mu.Lock()
 	other.Server.CloseClientConnections()
 	other.Mu.Unlock()
@@ -821,5 +848,98 @@ func TestAPanelDownGivesItsLastAnswer(t *testing.T) {
 	}
 	if _, body := w.get("/s/"+token+"/links", "Mozilla/5.0"); len(names(t, body)) != 2 {
 		t.Fatalf("the page: %v", names(t, body))
+	}
+}
+
+func TestShopLinkRecoversAfterRotationAndLegacySync(t *testing.T) {
+	w := newWorld(t)
+	token, username := w.customer()
+	ctx := context.Background()
+	for i, broken := range []string{w.panel.URL() + "/", w.panel.URL() + "/sub/dead", ""} {
+		if _, err := w.s.Pool.Exec(ctx, `update subscription_panels set panel_subscription_url = nullif($1, '')`, broken); err != nil {
+			t.Fatal(err)
+		}
+		part := []string{"", "/links", "/xray"}[i]
+		response, body := w.get("/s/"+token+part, oldV2rayNG)
+		if response.StatusCode != 200 || configs.Count(body) != 2 {
+			t.Fatalf("%s: %d %s", part, response.StatusCode, body)
+		}
+		row := testdb.Row(t, w.s, `select s.panel_subscription_url as main, m.panel_subscription_url as member
+			from subscriptions s join subscription_panels m on m.subscription_id=s.id where s.access_token=$1`, token)
+		if row["member"] != w.panel.URL()+"/sub/cust"+username || row["main"] != row["member"] {
+			t.Fatal(row)
+		}
+	}
+}
+
+func TestStaleRepairDoesNotUndoRotation(t *testing.T) {
+	w := newWorld(t)
+	token, _ := w.customer()
+	ctx := context.Background()
+	sub, err := w.s.SubscriptionByToken(ctx, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.s.Pool.Exec(ctx, `update subscription_panels set panel_subscription_url = 'https://shop.test/new'`); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := w.s.RepairLink(ctx, sub.ID, token, sub.Panels[0], "https://shop.test/older"); err != nil || ok {
+		t.Fatalf("stale repair: %v %v", ok, err)
+	}
+}
+
+func TestNoCrossDeviceOrRevokedCache(t *testing.T) {
+	status := 200
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+		if status == 200 {
+			_, _ = io.WriteString(w, "vless://u@a#ok")
+		}
+	}))
+	defer server.Close()
+	h := &Handler{}
+	h.setup()
+	p := store.LinkPanel{PanelID: "one", URL: server.URL + "/sub/x"}
+	ask := func(device string, code int) {
+		t.Helper()
+		req := httptest.NewRequest("GET", "/s/pub", nil)
+		req.Header.Set("X-HWID", device)
+		a := h.fetch(req.Context(), req, p, "", "")
+		if a == nil || a.response.StatusCode != code {
+			t.Fatalf("device %s: %+v, want %d", device, a, code)
+		}
+	}
+	ask("a", 200)
+	status = 503
+	ask("a", 200)
+	ask("b", 503)
+	status = 403
+	ask("a", 403)
+	status = 503
+	ask("a", 503)
+}
+
+func TestRawAppliesSelection(t *testing.T) {
+	w := newWorld(t)
+	token, username := w.customer()
+	testdb.SetSources(t, w.s, w.group, testdb.Source{PanelID: w.panelID, PanelGroupID: 2})
+	w.setHost(w.hostID(2, "🇩🇪 DE-1"), true, ptr("Selected"), nil)
+	sub, err := w.s.SubscriptionByToken(context.Background(), token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{Store: w.s, Catalog: w.catalog}
+	h.setup()
+	_, text := w.get("/s/"+token+"/links", oldV2rayNG)
+	if !strings.Contains(text, "Selected") {
+		t.Fatal(text)
+	}
+	body, _ := json.Marshal(map[string]any{"body": map[string]any{"links": []string{
+		"vless://u@de.example.com:443?type=ws#🇩🇪 DE-1 " + username,
+		"trojan://u@other.example.com:443#unrelated",
+	}}})
+	result, ok := h.rawProfile(context.Background(), sub, []string{string(body)}, []string{w.panelID}, "https://shop.test/s/"+token, "")
+	if !ok || strings.Contains(result, "unrelated") || !strings.Contains(result, "Selected") {
+		t.Fatal(result)
 	}
 }

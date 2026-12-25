@@ -75,7 +75,7 @@ export const staffApi = api.injectEndpoints({
     }),
     staffUpdatePanel: builder.mutation<PanelView, { id: string; body: PanelUpdateInput }>({
       query: ({ id, body }) => ({ url: `${STAFF}/panels/${id}`, method: "PUT", body }),
-      invalidatesTags: ["StaffPanel", "StaffPlan"],
+      invalidatesTags: ["StaffPanel", "StaffPlan", "StaffGroup", "StaffGroupHosts", "StaffSubscription", "ShopSubscription", "ShopOrder", "StaffOrder"],
     }),
     staffCheckPanel: builder.mutation<PanelView, string>({
       query: (id) => ({ url: `${STAFF}/panels/${id}/check`, method: "POST" }),
@@ -88,21 +88,22 @@ export const staffApi = api.injectEndpoints({
     }),
     staffAddSubscriptionDomain: builder.mutation<SubscriptionDomainsView, SubscriptionDomainInput>({
       query: (body) => ({ url: `${STAFF}/subscription-domains`, method: "POST", body }),
-      invalidatesTags: ["StaffSubscriptionDomain", "StaffSubscription"],
+      invalidatesTags: ["StaffSubscriptionDomain", "StaffSubscription", "ShopSubscription", "ShopOrder", "StaffOrder"],
     }),
     staffMakePrimarySubscriptionDomain: builder.mutation<SubscriptionDomainsView, string>({
       query: (domain) => ({ url: `${STAFF}/subscription-domains/${encodeURIComponent(domain)}/primary`, method: "PUT" }),
-      invalidatesTags: ["StaffSubscriptionDomain", "StaffSubscription"],
+      invalidatesTags: ["StaffSubscriptionDomain", "StaffSubscription", "ShopSubscription", "ShopOrder", "StaffOrder"],
     }),
     staffRemoveSubscriptionDomain: builder.mutation<SubscriptionDomainsView, string>({
       query: (domain) => ({ url: `${STAFF}/subscription-domains/${encodeURIComponent(domain)}`, method: "DELETE" }),
-      invalidatesTags: ["StaffSubscriptionDomain", "StaffSubscription"],
+      invalidatesTags: ["StaffSubscriptionDomain", "StaffSubscription", "ShopSubscription", "ShopOrder", "StaffOrder"],
     }),
     staffCheckSubscriptionDomain: builder.mutation<SubscriptionDomainCheck, string>({
       query: (domain) => ({ url: `${STAFF}/subscription-domains/${encodeURIComponent(domain)}/check`, method: "POST" }),
     }),
     staffPanelGroups: builder.query<PanelGroup[], string>({
       query: (id) => `${STAFF}/panels/${id}/groups`,
+      providesTags: ["StaffPanel"],
     }),
 
     // ------------------------------------------------------------ groups
@@ -245,7 +246,7 @@ export const staffApi = api.injectEndpoints({
     }),
     staffCreateSubscription: builder.mutation<SubscriptionView, CreateSubscriptionInput>({
       query: (body) => ({ url: `${STAFF}/subscriptions`, method: "POST", body }),
-      invalidatesTags: ["StaffSubscription", "StaffCustomer"],
+      invalidatesTags: ["StaffSubscription", "StaffCustomer", "ShopSubscription", "ShopOrder", "StaffOrder"],
     }),
     staffSubscriptionAction: builder.mutation<
       SubscriptionView,
@@ -255,7 +256,7 @@ export const staffApi = api.injectEndpoints({
         url: `${STAFF}/subscriptions/${id}/actions/${action}`,
         method: "POST",
       }),
-      invalidatesTags: ["StaffSubscription", "StaffCustomer"],
+      invalidatesTags: ["StaffSubscription", "StaffCustomer", "ShopSubscription", "ShopOrder", "StaffOrder"],
     }),
 
     // ---------------------------------------------------------- payments

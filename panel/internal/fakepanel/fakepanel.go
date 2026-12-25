@@ -181,7 +181,7 @@ func (p *Panel) CallCount(key string) int {
 // -------------------------------------------------------------------- HTTP
 
 var userPath = regexp.MustCompile(`^/api/user/by-username/([^/]+)(/disabled)?$`)
-var subPath = regexp.MustCompile(`^/sub/([^/]+)/?(links|links_base64|xray|usage)?$`)
+var subPath = regexp.MustCompile(`^/sub/([^/]+)/?(links|links_base64|xray|usage|sing_box|clash|clash_meta)?$`)
 
 func (p *Panel) serve(w http.ResponseWriter, r *http.Request) {
 	p.Mu.Lock()
@@ -290,7 +290,11 @@ func (p *Panel) listUsers(w http.ResponseWriter, r *http.Request) {
 	sort.Strings(names)
 	page := []map[string]any{}
 	for i := offset; i < len(names) && i < offset+limit; i++ {
-		page = append(page, p.raw(p.Users[names[i]]))
+		row := p.raw(p.Users[names[i]])
+		if r.URL.Query().Get("load_sub") != "true" {
+			row["subscription_url"] = ""
+		}
+		page = append(page, row)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"users": page, "total": len(names)})
 }
@@ -528,7 +532,7 @@ func (p *Panel) subscription(w http.ResponseWriter, r *http.Request, token, form
 			})
 		}
 		writeJSON(w, http.StatusOK, out)
-	case format == "" && singBoxApps.MatchString(userAgent):
+	case format == "sing_box" || format == "" && singBoxApps.MatchString(userAgent):
 		var tags []string
 		outbounds := []map[string]any{}
 		for _, c := range configs {
@@ -551,7 +555,7 @@ func (p *Panel) subscription(w http.ResponseWriter, r *http.Request, token, form
 		}, outbounds...)
 		all = append(all, map[string]any{"type": "direct", "tag": "direct"})
 		writeJSON(w, http.StatusOK, map[string]any{"log": map[string]string{"level": "warn"}, "outbounds": all})
-	case format == "" && clashApps.MatchString(userAgent):
+	case format == "clash" || format == "clash_meta" || format == "" && clashApps.MatchString(userAgent):
 		var out strings.Builder
 		out.WriteString("mixed-port: 7890\nproxies:\n")
 		var names []string

@@ -61,6 +61,9 @@ type kept struct {
 // format read here, or the panels answered in different formats: the
 // caller then passes the answers on as they are.
 func Shape(bodies []string, plans []Plan, totals Totals, now time.Time, usernames []string) (string, Format, bool) {
+	if len(bodies) == 0 || len(plans) != len(bodies) {
+		return "", Unknown, false
+	}
 	answers := make([]parsed, len(bodies))
 	for i, body := range bodies {
 		answers[i] = parse(body)
@@ -129,6 +132,9 @@ func Shape(bodies []string, plans []Plan, totals Totals, now time.Time, username
 	}
 
 	switch format {
+	case WireGuard:
+		data, err := shapeWireGuard(answers, list)
+		return data, WireGuard, err == nil
 	case Links:
 		return shapeLinks(answers, list), Links, true
 	case XrayJSON:
@@ -216,6 +222,29 @@ func Rewrite(body string, change func(string) string) string {
 	return change(body)
 }
 
+// HeaderLines reads the small allowlist of metadata that apps also
+// expect over HTTP when PasarGuard has placed it in the profile.
+func HeaderLines(body string) map[string]string {
+	if decoded, ok := decodeBase64(body); ok {
+		body = decoded
+	}
+	out := map[string]string{}
+	for _, line := range strings.Split(body, "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), ":")
+		if !ok {
+			continue
+		}
+		switch key = strings.ToLower(key); key {
+		case "#profile-update-interval", "#subscription-userinfo", "#profile-title":
+			value = strings.TrimSpace(value)
+			if value != "" && len(value) <= 2048 && strings.IndexFunc(value, func(r rune) bool { return r < 32 || r == 127 }) < 0 {
+				out[key[1:]] = value
+			}
+		}
+	}
+	return out
+}
+
 // SetHeaderLine sets the value of a header PasarGuard wrote into the body
 // ("#subscription-userinfo: …"), in a list of links (plain or base64) or a
 // Clash profile. A body without that line is returned as it is.
@@ -245,16 +274,21 @@ func SetHeaderLine(body, key, value string) string {
 
 // uniqueNames: names must be unique inside a profile, so a second
 // "Germany" becomes "Germany 2".
-func uniqueNames(list []kept) []string {
-	seen := map[string]int{}
+func uniqueNames(list []kept, reserved map[string]bool) []string {
+	next := map[string]int{}
 	out := make([]string, len(list))
 	for i, k := range list {
-		seen[k.name]++
-		if seen[k.name] == 1 {
-			out[i] = k.name
-		} else {
-			out[i] = fmt.Sprintf("%s %d", k.name, seen[k.name])
+		base := k.name
+		if base == "" {
+			base = "Proxy"
 		}
+		name := base
+		for reserved[name] {
+			next[base]++
+			name = fmt.Sprintf("%s %d", base, next[base]+1)
+		}
+		reserved[name] = true
+		out[i] = name
 	}
 	return out
 }
@@ -289,8 +323,16 @@ func configNames(answers []parsed) map[string]bool {
 }
 
 func shapeSingBox(answers []parsed, list []kept) string {
-	names := uniqueNames(list)
-	wasConfig := configNames(answers)
+	reserved := map[string]bool{}
+	items, _ := answers[0].singBox["outbounds"].([]any)
+	for _, item := range items {
+		out, _ := item.(map[string]any)
+		if !proxyTypes[stringOf(out["type"])] {
+			reserved[stringOf(out["tag"])] = true
+		}
+	}
+	names := uniqueNames(list, reserved)
+	wasConfig := configNames(answers[:1])
 	var proxies, endpoints []any
 	for i, k := range list {
 		item := copyMap(answers[k.index].proxies[k.item])
@@ -345,10 +387,18 @@ func shapeSingBox(answers []parsed, list []kept) string {
 }
 
 func shapeClash(answers []parsed, list []kept) string {
-	names := uniqueNames(list)
-	wasConfig := configNames(answers)
 	document := answers[0].clash
 	root := document.Content[0]
+	reserved := map[string]bool{"DIRECT": true, "REJECT": true, "GLOBAL": true}
+	if groups := mapValue(root, "proxy-groups"); groups != nil {
+		for _, group := range groups.Content {
+			if name := mapValue(group, "name"); name != nil {
+				reserved[name.Value] = true
+			}
+		}
+	}
+	names := uniqueNames(list, reserved)
+	wasConfig := configNames(answers[:1])
 	proxies := mapValue(root, "proxies")
 	proxies.Content = nil
 	for i, k := range list {
@@ -418,47 +468,18 @@ func contains(list []string, value string) bool {
 	return false
 }
 
-// Merge gives several panels' answers as one, unshaped: a list of links
-// (plain or base64) joined, a JSON list joined. A format that cannot be
-// joined safely (a sing-box or Clash profile) is the main panel's alone.
+// Merge uses the same selector and name handling for legacy subscriptions
+// without groups. Unknown and binary formats remain intact.
 func Merge(bodies []string) string {
-	answers := make([]parsed, len(bodies))
-	for i, body := range bodies {
-		answers[i] = parse(body)
+	if len(bodies) == 0 {
+		return ""
 	}
-	switch answers[0].format {
-	case Links:
-		var lines []string
-		seen := map[string]bool{}
-		for _, answer := range answers {
-			if answer.format != Links {
-				return bodies[0]
-			}
-			for _, line := range answer.lines {
-				if !seen[line] {
-					seen[line] = true
-					lines = append(lines, line)
-				}
-			}
+	if len(bodies) > 1 {
+		if merged, _, ok := Shape(bodies, make([]Plan, len(bodies)), Totals{}, time.Time{}, nil); ok {
+			return merged
 		}
-		all := append(append(append([]string{}, answers[0].head...), lines...), answers[0].tail...)
-		text := strings.Join(all, "\n")
-		if answers[0].base64 {
-			return base64.StdEncoding.EncodeToString([]byte(text))
-		}
-		return text
-	case XrayJSON:
-		var all []map[string]any
-		for _, answer := range answers {
-			if answer.format != XrayJSON {
-				return bodies[0]
-			}
-			all = append(all, answer.xray...)
-		}
-		return writeJSON(all, true)
-	default:
-		return bodies[0]
 	}
+	return bodies[0]
 }
 
 // Explain says, for the log, what each panel gave and which of the picked

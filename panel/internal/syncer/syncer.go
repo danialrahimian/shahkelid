@@ -223,8 +223,10 @@ type panelRead struct {
 // fromPanel is a copy as the panel's user makes it.
 func fromPanel(m usage.Member, user pasarguard.User) usage.Member {
 	m.PanelUserID = &user.ID
-	url := user.SubscriptionURL
-	m.PanelSubscriptionURL = &url
+	m.GroupIDs = user.GroupIDs
+	if user.SubscriptionURL != "" {
+		m.PanelSubscriptionURL = &user.SubscriptionURL
+	}
 	status := user.Status
 	m.PanelStatus = &status
 	m.DataLimitBytes = user.DataLimitBytes
@@ -268,6 +270,7 @@ func differs(current, next usage.Member) bool {
 		!sameTime(current.OnlineAt, next.OnlineAt) ||
 		!sameString(current.PanelSubscriptionURL, next.PanelSubscriptionURL) ||
 		!sameInt(current.PanelUserID, next.PanelUserID) ||
+		!sameGroups(current.GroupIDs, next.GroupIDs) ||
 		!sameInt(current.OnHoldDurationSeconds, next.OnHoldDurationSeconds) ||
 		current.LastError != nil
 }
@@ -288,7 +291,7 @@ func (s *Syncer) readPanel(ctx context.Context, p store.Panel, owned map[string]
 			read.pending = append(read.pending, o.SubscriptionID)
 		}
 	}
-	for offset := 0; ; offset += s.PageSize {
+	for offset := 0; ; {
 		users, total, err := client.ListUsers(ctx, offset, s.PageSize)
 		if err != nil {
 			read.err = err
@@ -310,8 +313,15 @@ func (s *Syncer) readPanel(ctx context.Context, p store.Panel, owned map[string]
 				read.result.Updated++
 			}
 		}
-		if len(users) < s.PageSize || offset+s.PageSize >= total {
+		// A panel may cap page sizes. An incomplete scan cannot establish
+		// which customers are missing.
+		offset += len(users)
+		if offset >= total {
 			break
+		}
+		if len(users) == 0 {
+			read.err = fmt.Errorf("incomplete users page at offset %d of %d", offset, total)
+			return read
 		}
 	}
 	// Ours, made here, and not in the panel's list any more: said once.
@@ -401,7 +411,11 @@ func (s *Syncer) align(ctx context.Context, panels []store.Panel) (changed, adde
 			}
 			client, err := s.Panels(p)
 			if err == nil {
-				_, err = client.UpdateLimits(ctx, sub.Username, pasarguard.Change{GroupIDs: wanted})
+				var updated pasarguard.User
+				updated, err = client.UpdateLimits(ctx, sub.Username, pasarguard.Change{GroupIDs: wanted})
+				if err == nil {
+					next = fromPanel(m, updated)
+				}
 			}
 			if err != nil {
 				s.Log.Warn("a panel user's groups could not be set; the next sync tries again", "subscription", id, "panel", p.Name, "err", err)

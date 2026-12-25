@@ -12,7 +12,7 @@ import {
 } from "./driver";
 
 /**
- * PasarGuard (https://github.com/PasarGuard/panel), checked against v5.4.1.
+ * PasarGuard (https://github.com/PasarGuard/panel), API and public subscription formats.
  *
  * Signing in: an API key goes in the X-Api-Key header. With a panel account
  * instead, a token from POST /api/admin/token is kept and reused, and fetched
@@ -51,7 +51,7 @@ const RESET_STRATEGY: Record<TrafficReset, string> = {
 
 /** PasarGuard sends datetimes without a zone; they are UTC. */
 const utcDate = (value: string | number | null): Date | null => {
-  if (value === null || value === 0 || value === "") return null;
+  if (value == null || value === 0 || value === "") return null;
   if (typeof value === "number") return new Date(value * 1000);
   return new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(value) ? value : `${value}Z`);
 };
@@ -66,7 +66,9 @@ export class PasarGuardDriver implements PanelDriver {
     private readonly baseUrl: string,
     private readonly credentials: PanelCredentials,
     private readonly fetchImpl: FetchLike = fetch,
-  ) {}
+  ) {
+    this.baseUrl = baseUrl.replace(/\/+$/, "");
+  }
 
   // ------------------------------------------------------------- transport
 
@@ -103,10 +105,12 @@ export class PasarGuardDriver implements PanelDriver {
       headers: { "content-type": "application/x-www-form-urlencoded" },
     });
     const body = await this.read<{ access_token: string }>(response, "sign in");
+    if (!body?.access_token?.trim()) throw new PanelUnavailableError("Sign in: missing access token");
     return body.access_token;
   }
 
   private async authorized(path: string, init: RequestInit & { json?: unknown } = {}) {
+    let used: Promise<string> | undefined;
     const attempt = async (): Promise<Response> => {
       const headers = new Headers(init.headers);
       if (this.credentials.kind === "api_key") {
@@ -116,7 +120,8 @@ export class PasarGuardDriver implements PanelDriver {
           this.token = undefined; // the next request tries again
           throw error;
         });
-        headers.set("authorization", `Bearer ${await this.token}`);
+        used = this.token;
+        headers.set("authorization", `Bearer ${await used}`);
       }
       return this.send(path, { ...init, headers });
     };
@@ -124,7 +129,8 @@ export class PasarGuardDriver implements PanelDriver {
     const response = await attempt();
     // An expired token: sign in again, once.
     if (response.status === 401 && this.credentials.kind === "password") {
-      this.token = undefined;
+      if (this.token === used) this.token = undefined;
+      await response.body?.cancel();
       return attempt();
     }
     return response;
@@ -134,7 +140,11 @@ export class PasarGuardDriver implements PanelDriver {
   private async read<T>(response: Response, what: string): Promise<T> {
     if (response.ok) {
       if (response.status === 204) return undefined as T;
-      return (await response.json()) as T;
+      try {
+        return (await response.json()) as T;
+      } catch {
+        throw new PanelUnavailableError(`${what}: invalid JSON response`);
+      }
     }
     const detail = await response.text().catch(() => "");
     const summary = `${what}: HTTP ${response.status} ${detail.slice(0, 300)}`.trim();
@@ -146,6 +156,19 @@ export class PasarGuardDriver implements PanelDriver {
 
   private userPath(username: string, suffix = "") {
     return `/api/user/by-username/${encodeURIComponent(username)}${suffix}`;
+  }
+
+  private subscriptionUrl(raw: string, suffix = "") {
+    const base = new URL(`${this.baseUrl}/`);
+    const url = typeof raw === "string" && raw.trim() ? URL.parse(raw.trim(), base.href) : null;
+    if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password ||
+        !url.pathname.replace(/\/+$/, "") ||
+        (url.origin === base.origin && url.pathname.replace(/\/+$/, "") === base.pathname.replace(/\/+$/, ""))) {
+      throw new PanelUnavailableError("Missing or invalid subscription URL");
+    }
+    url.hash = "";
+    url.pathname = url.pathname.replace(/\/+$/, "") + suffix;
+    return url.href;
   }
 
   private toUser(raw: RawUser): PanelUser {
@@ -162,7 +185,7 @@ export class PasarGuardDriver implements PanelDriver {
       groupIds: raw.group_ids ?? [],
       onlineAt: utcDate(raw.online_at),
       // Relative when the panel has no subscription domain set.
-      subscriptionUrl: new URL(raw.subscription_url, `${this.baseUrl}/`).toString(),
+      subscriptionUrl: this.subscriptionUrl(raw.subscription_url),
     };
   }
 
@@ -170,6 +193,12 @@ export class PasarGuardDriver implements PanelDriver {
 
   async health(): Promise<PanelHealth> {
     const response = await this.authorized("/api/system");
+    // Resellers can have users.read without system.read.
+    if (response.status === 403) {
+      await response.body?.cancel();
+      await this.listUsers({ offset: 0, limit: 1 });
+      return { version: null };
+    }
     const body = await this.read<{ version?: string }>(response, "read the panel's status");
     return { version: body.version ?? null };
   }
@@ -190,50 +219,49 @@ export class PasarGuardDriver implements PanelDriver {
     return body.groups.map(({ id, name, inbound_tags }) => ({ id, name, inboundTags: inbound_tags ?? [] }));
   }
 
-  /**
-   * A user's configs as a list of links, from their subscription link: the
-   * plain list, else the base64 one, else what a links app is given (the
-   * panel may have switched formats off).
-   */
-  async readLinks(subscriptionUrl: string): Promise<string> {
-    const bare = subscriptionUrl.replace(/\/+$/, "");
-    const tries: [string, Record<string, string>][] = [
-      [`${bare}/links`, {}],
-      [`${bare}/links_base64`, {}],
-      [bare, { "user-agent": "v2rayNG/1.9.0" }],
-    ];
-    let last: Error | undefined;
-    for (const [url, headers] of tries) {
-      let response: Response;
-      try {
-        response = await this.fetchImpl(url, { headers, signal: AbortSignal.timeout(TIMEOUT_MS), redirect: "follow" });
-      } catch (error) {
-        throw new PanelUnavailableError(`Could not read a subscription link: ${(error as Error).message}`, { cause: error });
+  private async readSubscription(raw: string, suffix: string, agent?: string): Promise<string | null> {
+    const url = this.subscriptionUrl(raw, suffix);
+    try {
+      const response = await this.fetchImpl(url, {
+        headers: agent ? { "user-agent": agent } : {},
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+        redirect: "error",
+      });
+      if (response.status !== 200) {
+        await response.body?.cancel();
+        if ([404, 406].includes(response.status)) return null;
+        const message = `Read subscription: HTTP ${response.status}`;
+        if (response.status >= 500 || [408, 429].includes(response.status)) throw new PanelUnavailableError(message);
+        throw new PanelRejectedError(response.status, message);
       }
-      const text = await response.text();
-      if (response.ok) {
-        const compact = text.replace(/\s+/g, "");
-        const decoded = /^[A-Za-z0-9+/_-]+=*$/.test(compact) ? Buffer.from(compact, "base64").toString("utf8") : null;
-        const links = decoded && decoded.includes("://") ? decoded : text;
-        if (links.includes("://") || text.trim() === "") return links;
-      }
-      last = new PanelRejectedError(response.status, `read a subscription link: HTTP ${response.status} ${text.slice(0, 200)}`);
+      return await response.text();
+    } catch (error) {
+      if (error instanceof PanelRejectedError || error instanceof PanelUnavailableError) throw error;
+      throw new PanelUnavailableError("Could not read the subscription");
     }
-    throw last!;
   }
 
-  /**
-   * A user's configs as PasarGuard's Xray JSON (every host, transports the
-   * link formats cannot carry too), else as links (readLinks).
-   */
+  async readLinks(subscriptionUrl: string): Promise<string> {
+    for (const suffix of ["/links", "/links_base64", ""]) {
+      const text = await this.readSubscription(subscriptionUrl, suffix, suffix ? undefined : "v2rayNG/1.9.0");
+      if (!text) continue;
+      const compact = text.replace(/\s+/g, "");
+      const links = /^[A-Za-z0-9+/_-]+=*$/.test(compact) ? Buffer.from(compact, "base64").toString("utf8") : text;
+      const lines = links.split(/\r?\n/).map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
+      if (lines.length && lines.every((line) => /^[a-z][a-z0-9+.-]*:\/\/\S+$/i.test(line))) return links;
+    }
+    throw new PanelUnavailableError("No readable subscription links");
+  }
+
   async readConfigs(subscriptionUrl: string): Promise<string> {
-    const bare = subscriptionUrl.replace(/\/+$/, "");
-    try {
-      const response = await this.fetchImpl(`${bare}/xray`, { signal: AbortSignal.timeout(TIMEOUT_MS), redirect: "follow" });
-      const text = await response.text();
-      if (response.ok && text.trimStart().startsWith("[")) return text;
-    } catch {
-      // links, then
+    const text = await this.readSubscription(subscriptionUrl, "/xray");
+    if (text) {
+      try {
+        const configs: unknown = JSON.parse(text);
+        if (Array.isArray(configs) && configs.length && configs.every((config) => typeof config?.remarks === "string")) return text;
+      } catch {
+        // A proxy may give a page or a truncated response. Try the link formats.
+      }
     }
     return this.readLinks(subscriptionUrl);
   }
@@ -313,9 +341,13 @@ export class PasarGuardDriver implements PanelDriver {
   }
 
   async listUsers({ offset, limit }: { offset: number; limit: number }) {
-    const query = new URLSearchParams({ offset: String(offset), limit: String(limit) });
+    // PasarGuard leaves subscription_url empty unless load_sub is explicit.
+    const query = new URLSearchParams({ offset: String(offset), limit: String(limit), load_sub: "true", sort: "username" });
     const response = await this.authorized(`/api/users?${query}`);
     const body = await this.read<{ users: RawUser[]; total: number }>(response, "list users");
+    if (!Array.isArray(body?.users) || !Number.isInteger(body.total) || body.total < body.users.length) {
+      throw new PanelUnavailableError("Invalid users page");
+    }
     return { users: body.users.map((raw) => this.toUser(raw)), total: body.total };
   }
 }
