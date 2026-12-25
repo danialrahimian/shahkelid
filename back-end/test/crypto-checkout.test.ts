@@ -227,6 +227,15 @@ describe("Paying USDT on TRON", () => {
     assert.notEqual(first.quote.amountUnits, second.quote.amountUnits, "two open quotes never share an amount");
   });
 
+  it("Never credits a transfer from before the payment was created, even for an exact amount", async () => {
+    const buyer = await signedInCustomer(emails);
+    const { order, quote } = await payWithUsdt(buyer, await aStore());
+    const transfer = chain.send(quote.amountUnits, { at: new Date(Date.now() - 60_000) });
+    await scanUsdt(database());
+    assert.equal(await orderStatus(order.id), "pending");
+    assert.equal((await transferRow(transfer.txHash))!.match, "unmatched");
+  });
+
   it("[acceptance] When the exact amount arrives, then the order is paid, recorded and fulfilled", async () => {
     const store = await aStore();
     const buyer = await signedInCustomer(emails);
@@ -343,6 +352,8 @@ describe("Paying USDT on TRON", () => {
     // Sent just before the quote expired...
     chain.send(quote.amountUnits, { at: new Date(Date.parse(quote.expiresAt) - 1000) });
     // ...and the quote closed before the watcher saw it.
+    await database().update(payments).set({ createdAt: new Date(Date.now() - 120_000) })
+      .where(eq(payments.orderId, order.id));
     await database()
       .update(cryptoInvoices)
       .set({ expiresAt: new Date(Date.now() - 500) })

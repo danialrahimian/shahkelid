@@ -9,7 +9,7 @@ import { setZarinpal } from "../src/modules/billing/zarinpal";
 import type { PanelUser } from "../src/modules/provisioning/driver";
 import { provisionSubscription } from "../src/modules/provisioning/provision";
 import { runRenewalJob } from "../src/modules/provisioning/worker";
-import { renewalTarget } from "../src/modules/subscriptions/renewal";
+import { applyRenewal, renewalTarget } from "../src/modules/subscriptions/renewal";
 import { panels } from "../src/modules/infrastructure/schema";
 import { subscriptionEvents, subscriptions } from "../src/modules/subscriptions/schema";
 import { panelUsernameFor } from "../src/modules/subscriptions/service";
@@ -189,6 +189,32 @@ describe("Renewing", () => {
     assert.equal((await buyer.client.get(`${SHOP}/orders/${orderId}`)).data.status, "fulfilled");
     const kinds = (await database().select().from(subscriptionEvents).where(eq(subscriptionEvents.subscriptionId, subscriptionId))).map((e) => e.kind);
     assert.ok(kinds.includes("renewed"));
+  });
+
+  it("Never overwrites a paid renewal awaiting retry with another order", async () => {
+    const store = await aStore();
+    const { buyer, subscriptionId } = await aCustomerWithService(store);
+    const first = await renew(buyer, subscriptionId, store.planId);
+    const second = await renew(buyer, subscriptionId, store.planId);
+    const update = store.fake.updateLimits.bind(store.fake);
+    store.fake.updateLimits = async () => { throw new Error("timeout"); };
+    await assert.rejects(applyRenewal(database(), first), /timeout/);
+    store.fake.updateLimits = update;
+    await assert.rejects(applyRenewal(database(), second), /renewal.*in progress/);
+    await Promise.all([applyRenewal(database(), first), applyRenewal(database(), first)]);
+    await applyRenewal(database(), second);
+    const service = await row(subscriptionId);
+    assert.equal(service.dataLimitBytes, 150 * GB);
+    assert.equal(service.onHoldDurationSeconds, 90 * 86400);
+  });
+
+  it("Does not reactivate a service disabled after a renewal was paid", async () => {
+    const store = await aStore();
+    const { buyer, subscriptionId } = await aCustomerWithService(store);
+    const order = await renew(buyer, subscriptionId, store.planId);
+    await database().update(subscriptions).set({ status: "disabled" }).where(eq(subscriptions.id, subscriptionId));
+    await assert.rejects(applyRenewal(database(), order), /disabled/);
+    assert.equal((await row(subscriptionId)).status, "disabled");
   });
 
   it("When the panel took the renewal but its answer was lost, then the retry does not add it twice", async () => {

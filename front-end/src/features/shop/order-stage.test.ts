@@ -34,6 +34,17 @@ const payment = (status: NonNullable<OrderView["payment"]>["status"]) => ({
 });
 
 describe("The order page", () => {
+  it("Stops polling when a previously delivered service was deleted or refunded", () => {
+    const subscription = { id: "s", status: "deleted" as const, link: null };
+    for (const kind of ["new", "renewal"] as const) {
+      expect(stageOf(anOrder({ kind, status: "fulfilled", subscription }))).toBe("deleted");
+      expect(stageOf(anOrder({ kind, status: "refunded", subscription }))).toBe("refunded");
+    }
+    expect(pollEvery("deleted")).toBe(0);
+    expect(pollEvery("refunded")).toBe(0);
+    expect(stageOf(anOrder({ status: "failed" }))).toBe("failed");
+  });
+
   it("When the link exists, then the service is ready and the page stops asking", () => {
     const order = anOrder({
       status: "fulfilled",

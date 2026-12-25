@@ -75,7 +75,7 @@ export const staffApi = api.injectEndpoints({
     }),
     staffUpdatePanel: builder.mutation<PanelView, { id: string; body: PanelUpdateInput }>({
       query: ({ id, body }) => ({ url: `${STAFF}/panels/${id}`, method: "PUT", body }),
-      invalidatesTags: ["StaffPanel", "StaffPlan", "StaffGroup", "StaffGroupHosts", "StaffSubscription", "ShopSubscription", "ShopOrder", "StaffOrder"],
+      invalidatesTags: ["StaffPanel", "StaffPlan", "ShopPlan", "StaffGroup", "StaffGroupHosts", "StaffSubscription", "ShopSubscription", "ShopOrder", "StaffOrder"],
     }),
     staffCheckPanel: builder.mutation<PanelView, string>({
       query: (id) => ({ url: `${STAFF}/panels/${id}/check`, method: "POST" }),
@@ -132,7 +132,7 @@ export const staffApi = api.injectEndpoints({
       { id: string; sources: { panelId: string; panelGroupId: number; allHosts: boolean }[] }
     >({
       query: ({ id, sources }) => ({ url: `${STAFF}/groups/${id}/sources`, method: "PUT", body: { sources } }),
-      invalidatesTags: ["StaffGroup", "StaffGroupHosts"],
+      invalidatesTags: ["StaffGroup", "StaffGroupHosts", "ShopPlan"],
     }),
     staffGroupHosts: builder.query<GroupHostsView, string>({
       query: (id) => `${STAFF}/groups/${id}/hosts`,
@@ -177,11 +177,11 @@ export const staffApi = api.injectEndpoints({
         method: id ? "PUT" : "POST",
         body,
       }),
-      invalidatesTags: ["StaffPlan"],
+      invalidatesTags: ["StaffPlan", "ShopPlan"],
     }),
     staffArchivePlan: builder.mutation<PlanView, string>({
       query: (id) => ({ url: `${STAFF}/plans/${id}/archive`, method: "POST" }),
-      invalidatesTags: ["StaffPlan"],
+      invalidatesTags: ["StaffPlan", "ShopPlan"],
     }),
 
     // --------------------------------------------------------- customers

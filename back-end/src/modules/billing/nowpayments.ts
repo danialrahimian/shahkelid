@@ -9,7 +9,7 @@ import logger from "../../libraries/logger";
 import type { Db } from "../../platform/db/client";
 import { ApiError } from "../../platform/http/api-error";
 import { alertStaff } from "../notifications/alerts";
-import { payableOrder, settlePayment } from "./orders";
+import { beginGatewayPayment, settlePayment } from "./orders";
 import { freshRate } from "./rates";
 import { cryptoInvoices, payments } from "./schema";
 import { baseUnits } from "./usdt-checkout";
@@ -139,13 +139,8 @@ export const startNowPayments = async (db: Db, userId: string, orderId: string) 
   if (!isNowPaymentsConfigured()) throw new ApiError(409, "METHOD_UNAVAILABLE", "NOWPayments is not set up");
   const rate = await freshRate(db);
   if (!rate) throw new ApiError(503, "RATE_UNAVAILABLE", "No fresh USDT rate");
-  const order = await payableOrder(db, userId, orderId);
+  const { order, payment } = await beginGatewayPayment(db, userId, orderId, "nowpayments");
   const units = baseUnits(order.totalToman, rate.bidToman);
-
-  const [payment] = await db
-    .insert(payments)
-    .values({ orderId: order.id, userId, method: "nowpayments", status: "initiated", amountToman: order.totalToman })
-    .returning();
 
   try {
     const invoice = await nowpayments().createInvoice({

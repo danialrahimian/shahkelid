@@ -16,11 +16,12 @@ import { writeAudit } from "../access/audit";
 import { subscriptionBase } from "../infrastructure/domains";
 import { plans } from "../catalog/schema";
 import { groupIdsOfPlan, panelsOfGroups } from "../groups/service";
-import { groups } from "../groups/schema";
+import { groupSources, groups } from "../groups/schema";
 import { accountLabel, optionalAccountLabel, users } from "../identity/schema";
 import { base32Encode } from "../identity/totp";
 import { panels } from "../infrastructure/schema";
 import type { PanelUser } from "../provisioning/driver";
+import type { Snapshot } from "./renewal";
 import { subscriptionEvents, subscriptionGroups, subscriptionPanels, subscriptions } from "./schema";
 
 /**
@@ -258,20 +259,11 @@ export const fromPanel = (user: PanelUser) => ({
  * Why a plan cannot be sold, in words an operator can act on. Only asked once
  * placing has failed, so the sale path stays short.
  */
-const whyNoPanel = async (executor: Executor, planId: string) => {
-  const { rows } = await executor.execute<{ groups: number; sources: number; active: number }>(sql`
-    select
-      count(distinct pg.group_id)::int as groups,
-      count(gs.panel_id)::int as sources,
-      count(gs.panel_id) filter (where p.is_active)::int as active
-    from plan_groups pg
-    left join group_sources gs on gs.group_id = pg.group_id
-    left join panels p on p.id = gs.panel_id
-    where pg.plan_id = ${planId}
-  `);
-  const counts = rows[0] ?? { groups: 0, sources: 0, active: 0 };
-  if (counts.groups === 0) return "This plan has no group. Edit the plan and choose its groups.";
-  if (counts.sources === 0) return "The plan's groups take nothing from any panel. Add a panel's group to them under Groups.";
+const whyNoPanel = async (executor: Executor, groupIds: string[]) => {
+  if (!groupIds.length) return "This plan has no group. Edit the plan and choose its groups.";
+  const [source] = await executor.select({ id: groupSources.groupId }).from(groupSources)
+    .where(inArray(groupSources.groupId, groupIds)).limit(1);
+  if (!source) return "The plan's groups take nothing from any panel. Add a panel's group to them under Groups.";
   return "Every panel the plan's groups take from is switched off. Turn one on under Panels.";
 };
 
@@ -287,11 +279,13 @@ export const createSubscription = async (
     userId,
     planId,
     orderId,
+    snapshot,
   }: {
     userId: string;
     planId: string;
     /** A paid order: its plan is made even if it has since gone off sale. */
     orderId?: string;
+    snapshot?: Snapshot;
   },
 ): Promise<string> => {
   const [customer] = await executor
@@ -303,15 +297,16 @@ export const createSubscription = async (
     throw new ApiError(409, "CONFLICT", "That customer's account is not active");
   }
 
-  const [plan] = await executor.select().from(plans).where(eq(plans.id, planId));
+  const [plan] = await executor.select().from(plans).where(eq(plans.id, planId)).for("share");
   if (!plan) throw notFound("No such plan");
+  const terms = snapshot ?? plan;
   if (!orderId && (plan.archivedAt || !plan.isActive)) throw notFound("No such plan on sale");
 
   // The panels its groups take from, in the groups' order: the first is the
   // subscription's main panel.
-  const groupIds = await groupIdsOfPlan(executor, planId);
+  const groupIds = snapshot?.groupIds ?? await groupIdsOfPlan(executor, planId);
   const places = await panelsOfGroups(executor, groupIds);
-  if (places.length === 0) throw new ApiError(409, "NO_SERVER_AVAILABLE", await whyNoPanel(executor, planId));
+  if (places.length === 0) throw new ApiError(409, "NO_SERVER_AVAILABLE", await whyNoPanel(executor, groupIds));
   const place = places[0]!;
 
   // The id is taken first: the panel username is made from it.
@@ -326,8 +321,10 @@ export const createSubscription = async (
     panelUsername: panelUsernameFor(id),
     status: "provisioning",
     isTrial: plan.isTrial,
-    dataLimitBytes: plan.dataLimitBytes,
-    deviceLimit: plan.deviceLimit,
+    dataLimitBytes: terms.dataLimitBytes,
+    deviceLimit: terms.deviceLimit,
+    trafficReset: snapshot?.trafficReset ?? plan.trafficReset,
+    onHoldDurationSeconds: terms.durationDays * 86400,
     startsOnFirstUse: true,
     accessToken: newAccessToken(),
   });
@@ -336,7 +333,7 @@ export const createSubscription = async (
       subscriptionId: id,
       panelId: each.panelId,
       groupIds: each.panelGroupIds,
-      dataLimitBytes: plan.dataLimitBytes,
+      dataLimitBytes: terms.dataLimitBytes,
     })),
   );
   await executor.insert(subscriptionGroups).values(groupIds.map((groupId) => ({ subscriptionId: id, groupId })));

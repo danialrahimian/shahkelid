@@ -1,17 +1,19 @@
 import type { InvoiceView, OrderView, PublicPlan } from "@shah-kelid/contracts";
-import { and, asc, desc, eq, exists, inArray, isNull, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, exists, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
 
 import config from "../../config";
 import type { Db, Executor } from "../../platform/db/client";
 import { ApiError, notFound } from "../../platform/http/api-error";
 import { planGroups, plans } from "../catalog/schema";
+import { groupSources } from "../groups/schema";
+import { groupIdsOfPlan } from "../groups/service";
 import { accountLabel, users } from "../identity/schema";
 import { post } from "../ledger/ledger";
 import { alertStaff } from "../notifications/alerts";
 import { format, notifyCustomer, siteUrl } from "../notifications/notify";
 import { panels } from "../infrastructure/schema";
 import { subscriptions } from "../subscriptions/schema";
-import { assertRenewable, requestRenewal } from "../subscriptions/renewal";
+import { assertRenewable, requestRenewal, type Snapshot } from "../subscriptions/renewal";
 import { createSubscription, linkFor } from "../subscriptions/service";
 import { quoteForPayment } from "./crypto-quote";
 import { invoices, orderItems, orders, payments } from "./schema";
@@ -68,7 +70,10 @@ const onSale = and(
   eq(plans.isTrial, false),
   isNull(plans.archivedAt),
   exists(
-    sql`(select 1 from ${planGroups} pg where pg.plan_id = ${plans.id})`,
+    sql`(select 1 from ${planGroups} pg
+      join ${groupSources} gs on gs.group_id = pg.group_id
+      join ${panels} p on p.id = gs.panel_id and p.is_active
+      where pg.plan_id = ${plans.id})`,
   ),
 );
 
@@ -88,9 +93,9 @@ const orderOf = async (executor: Executor, userId: string, orderId: string) => {
   return order;
 };
 
-const snapshotOf = async (executor: Executor, orderId: string): Promise<PublicPlan> => {
+const snapshotOf = async (executor: Executor, orderId: string): Promise<Snapshot> => {
   const [item] = await executor.select().from(orderItems).where(eq(orderItems.orderId, orderId));
-  return item!.planSnapshot as PublicPlan;
+  return item!.planSnapshot as Snapshot;
 };
 
 export const orderView = async (executor: Executor, order: OrderRow): Promise<OrderView> => {
@@ -98,7 +103,7 @@ export const orderView = async (executor: Executor, order: OrderRow): Promise<Or
     .select()
     .from(payments)
     .where(eq(payments.orderId, order.id))
-    .orderBy(desc(payments.createdAt))
+    .orderBy(desc(sql`${payments.status} = 'succeeded'`), desc(payments.createdAt))
     .limit(1);
 
   let subscription: OrderView["subscription"] = null;
@@ -129,7 +134,7 @@ export const orderView = async (executor: Executor, order: OrderRow): Promise<Or
     kind: order.kind === "renewal" ? "renewal" : "new",
     status: order.status,
     totalToman: order.totalToman,
-    plan: await snapshotOf(executor, order.id),
+    plan: toPublicPlan(await snapshotOf(executor, order.id)),
     createdAt: order.createdAt.toISOString(),
     expiresAt: order.expiresAt.toISOString(),
     paidAt: order.paidAt?.toISOString() ?? null,
@@ -184,13 +189,14 @@ export const createOrder = async (
     if (existing) return orderView(db, existing);
   }
 
-  const [plan] = await db.select().from(plans).where(and(eq(plans.id, planId), onSale));
-  if (!plan) throw new ApiError(404, "PLAN_NOT_ON_SALE", "That plan is not on sale");
-  // A renewal is checked before paying: nobody should pay for one that cannot be applied.
-  if (renewSubscriptionId) await assertRenewable(db, userId, renewSubscriptionId, plan.id);
-
   try {
     const order = await db.transaction(async (tx) => {
+      // savePlan updates the plan before replacing its groups. Read both
+      // under the same row lock so a sale cannot mix two revisions.
+      const [plan] = await tx.select().from(plans).where(and(eq(plans.id, planId), onSale)).for("share");
+      if (!plan) throw new ApiError(404, "PLAN_NOT_ON_SALE", "That plan is not on sale");
+      const groupIds = await groupIdsOfPlan(tx, plan.id);
+      if (renewSubscriptionId) await assertRenewable(tx, userId, renewSubscriptionId, groupIds);
       const [order] = await tx
         .insert(orders)
         .values({
@@ -206,7 +212,7 @@ export const createOrder = async (
       await tx.insert(orderItems).values({
         orderId: order!.id,
         planId: plan.id,
-        planSnapshot: { ...toPublicPlan(plan), trafficReset: plan.trafficReset },
+        planSnapshot: { ...toPublicPlan(plan), trafficReset: plan.trafficReset, groupIds } satisfies Snapshot,
         unitPriceToman: plan.priceToman,
         totalToman: plan.priceToman,
       });
@@ -231,12 +237,29 @@ export const createOrder = async (
 
 /** An order that can still be paid: this customer's, pending, not lapsed. */
 export const payableOrder = async (executor: Executor, userId: string, orderId: string) => {
-  const order = await orderOf(executor, userId, orderId);
+  // Called inside the transaction inserting the attempt. A second submit
+  // waits here, then sees a receipt committed by the first request.
+  const [order] = await executor.select().from(orders)
+    .where(and(eq(orders.id, orderId), eq(orders.userId, userId))).for("no key update");
+  if (!order) throw notFound("No such order");
+  const [waiting] = await executor.select({ id: payments.id }).from(payments)
+    .where(and(eq(payments.orderId, order.id), eq(payments.status, "pending_review")));
+  if (waiting) throw new ApiError(409, "ORDER_NOT_PAYABLE", "A receipt is already waiting for review");
   if (order.status !== "pending" || order.expiresAt.getTime() < Date.now()) {
     throw new ApiError(409, "ORDER_NOT_PAYABLE", `The order is ${order.status}`);
   }
   return order;
 };
+
+/** Reserve an attempt before contacting the gateway, without holding a lock during HTTP. */
+export const beginGatewayPayment = (db: Db, userId: string, orderId: string, method: "zarinpal" | "nowpayments") =>
+  db.transaction(async (tx) => {
+    const order = await payableOrder(tx, userId, orderId);
+    const [payment] = await tx.insert(payments)
+      .values({ orderId: order.id, userId, method, amountToman: order.totalToman })
+      .returning();
+    return { order, payment: payment! };
+  });
 
 // ---------------------------------------------------------------- settling
 
@@ -274,7 +297,7 @@ const markPaidAndFulfil = async (tx: Executor, order: OrderRow, paymentId: strin
 const makeSubscriptionFor = async (tx: Executor, order: OrderRow) => {
   const plan = await snapshotOf(tx, order.id);
   const subscriptionId = await tx.transaction((savepoint) =>
-    createSubscription(savepoint, "system", { userId: order.userId, planId: plan.id, orderId: order.id }),
+    createSubscription(savepoint, "system", { userId: order.userId, planId: plan.id, orderId: order.id, snapshot: plan }),
   );
   const [fulfilled] = await tx
     .update(orders)
@@ -433,6 +456,9 @@ export const expireLapsedOrders = async (db: Db) =>
               lapsed.map((order) => order.id),
             ),
             inArray(payments.status, ["initiated", "pending"]),
+            // The customer can no longer start a payment, but a bank
+            // transaction already in flight still needs reconciliation.
+            or(ne(payments.method, "zarinpal"), isNull(payments.providerReference)),
           ),
         );
     }

@@ -17,7 +17,7 @@ import {
 
 import { actorKind } from "../access/schema";
 import { orders } from "../billing/schema";
-import { plans } from "../catalog/schema";
+import { plans, trafficReset } from "../catalog/schema";
 import { users } from "../identity/schema";
 import { groups } from "../groups/schema";
 import { panels } from "../infrastructure/schema";
@@ -59,6 +59,8 @@ export const subscriptions = pgTable(
     // the limits currently in force; renewals and top-ups change them
     dataLimitBytes: wholeNumber("data_limit_bytes"),
     deviceLimit: integer("device_limit"),
+    // Older services use the plan until the first renewal.
+    trafficReset: trafficReset("traffic_reset"),
     expiresAt: at("expires_at"),
     startsOnFirstUse: boolean("starts_on_first_use").notNull().default(false),
     // While on hold: how long it runs once it starts (a renewal adds to it).

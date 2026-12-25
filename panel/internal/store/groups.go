@@ -116,7 +116,8 @@ type Pending struct {
 func (s *Store) PendingMembers(ctx context.Context, ids []string) ([]Pending, error) {
 	rows, err := s.Pool.Query(ctx, `
 		select `+memberColumns+`, s.panel_username, s.data_limit_bytes, s.device_limit::bigint,
-			(pl.duration_days * 86400)::bigint, pl.traffic_reset::text,
+			coalesce(s.on_hold_duration_seconds, pl.duration_days * 86400)::bigint,
+			coalesce(s.traffic_reset, pl.traffic_reset)::text,
 			coalesce((select sum(o.used_bytes) from subscription_panels o
 				where o.subscription_id = m.subscription_id and o.panel_user_id is not null), 0)::bigint
 		from subscription_panels m

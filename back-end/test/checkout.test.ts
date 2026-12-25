@@ -6,6 +6,8 @@ import { and, eq } from "drizzle-orm";
 
 import config from "../src/config";
 import { invoices, orders, payments } from "../src/modules/billing/schema";
+import { plans, planGroups } from "../src/modules/catalog/schema";
+import { panels } from "../src/modules/infrastructure/schema";
 import { billingTick } from "../src/modules/billing/worker";
 import { setZarinpal } from "../src/modules/billing/zarinpal";
 import { balanceOf } from "../src/modules/ledger/ledger";
@@ -147,6 +149,46 @@ describe("The storefront", () => {
     assert.ok(ids.includes(store.planId));
     assert.ok(!ids.includes(hidden.data.id));
     assert.equal(plans.data[0].panels, undefined);
+  });
+
+  it("Hides and refuses plans with no active source before checkout", async () => {
+    const buyer = await signedInCustomer(emails);
+    const store = await aStore();
+    await database().update(panels).set({ isActive: false }).where(eq(panels.id, store.panelId));
+    const listed = await buyer.client.get(`${SHOP}/plans`);
+    assert.ok(!listed.data.some((p: { id: string }) => p.id === store.planId));
+    const refused = await buyer.client.post(`${SHOP}/orders`, { planId: store.planId });
+    assert.equal(refused.data.error.code, "PLAN_NOT_ON_SALE");
+  });
+
+  it("Delivers the ordered limits and groups even if staff edit the plan before payment", async () => {
+    const store = await aStore();
+    const other = await aStore();
+    const buyer = await signedInCustomer(emails);
+    const order = await anOrder(buyer, store);
+    const view = await buyer.client.get(`${SHOP}/orders/${order.id}`);
+    assert.equal(view.data.plan.groupIds, undefined);
+    await database().update(plans).set({
+      durationDays: 10, dataLimitBytes: null, deviceLimit: 5, trafficReset: "daily",
+    }).where(eq(plans.id, store.planId));
+    await database().update(planGroups).set({ groupId: other.groupId }).where(eq(planGroups.planId, store.planId));
+    const removal = await store.staff.client.delete(`${STAFF}/groups/${store.groupId}`);
+    assert.equal(removal.status, 409, "the pending order still needs the original group");
+    await buyer.client.post(`${SHOP}/orders/${order.id}/pay/zarinpal`);
+    gateway.pay(gateway.lastAuthority);
+    await zarinpalReturns(gateway.lastAuthority, "OK");
+    const id = (await orderRow(order.id)).subscriptionId!;
+    const [service] = await database().select().from(subscriptions).where(eq(subscriptions.id, id));
+    assert.equal(service!.dataLimitBytes, 50 * 1024 ** 3);
+    assert.equal(service!.deviceLimit, 2);
+    assert.equal(service!.panelId, store.panelId);
+    const create = store.fake.createUser.bind(store.fake);
+    store.fake.createUser = async (input) => {
+      assert.equal(input.trafficReset, "no_reset");
+      return create(input);
+    };
+    assert.equal(await provisionSubscription(database(), id), "provisioned");
+    assert.equal(store.fake.users.get(service!.panelUsername)?.onHoldDurationSeconds, 30 * 86400);
   });
 
   it("When a visitor who is not signed in tries to order, then they are asked to sign in", async () => {
@@ -370,6 +412,33 @@ describe("Paying with Zarinpal", () => {
     assert.equal((await orderRow(order.id)).status, "fulfilled");
   });
 
+  it("Recovers a bank payment without a callback after the order expired during an outage", async () => {
+    const buyer = await signedInCustomer(emails);
+    const order = await anOrder(buyer, await aStore());
+    await buyer.client.post(`${SHOP}/orders/${order.id}/pay/zarinpal`);
+    const authority = gateway.lastAuthority;
+    await database().update(orders).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(orders.id, order.id));
+    await database().update(payments).set({ createdAt: new Date(Date.now() - 120_000) }).where(eq(payments.orderId, order.id));
+    gateway.down = true;
+    try { await billingTick(database()); } finally { gateway.down = false; }
+    gateway.pay(authority);
+    await billingTick(database());
+    assert.equal((await orderRow(order.id)).status, "fulfilled");
+  });
+
+  it("Shows the successful attempt even if a later tab opened another payment", async () => {
+    const buyer = await signedInCustomer(emails);
+    const order = await anOrder(buyer, await aStore());
+    await buyer.client.post(`${SHOP}/orders/${order.id}/pay/zarinpal`);
+    const first = gateway.lastAuthority;
+    await buyer.client.post(`${SHOP}/orders/${order.id}/pay/zarinpal`);
+    gateway.pay(first);
+    await zarinpalReturns(first, "OK");
+    const view = await buyer.client.get(`${SHOP}/orders/${order.id}`);
+    assert.equal(view.data.payment.status, "succeeded");
+    assert.ok(view.data.payment.refId);
+  });
+
   it("When Zarinpal cannot be reached to start a payment, then the customer is told and nothing is charged", async () => {
     const store = await aStore();
     const buyer = await signedInCustomer(emails);
@@ -417,9 +486,11 @@ describe("When the service cannot be delivered at once", () => {
   it("When the plan's group gives nothing, then the order is paid but waits, staff are told, and can make it once the group is fixed", async () => {
     const store = await aStore();
     const buyer = await signedInCustomer(emails);
+    const order = await anOrder(buyer, store);
+    await buyer.client.post(`${SHOP}/orders/${order.id}/pay/zarinpal`);
     await emptyGroup(store);
-
-    const { order } = await buyWithZarinpal(buyer, store);
+    gateway.pay(gateway.lastAuthority);
+    await zarinpalReturns(gateway.lastAuthority, "OK");
 
     const row = await orderRow(order.id);
     assert.equal(row.status, "paid");
@@ -454,6 +525,9 @@ describe("Paying card to card", () => {
     });
     assert.equal(sent.status, 201, JSON.stringify(sent.data));
     assert.equal(sent.data.payment.status, "pending_review");
+    const online = await buyer.client.post(`${SHOP}/orders/${order.id}/pay/zarinpal`);
+    assert.equal(online.status, 409);
+    assert.equal(online.data.error.code, "ORDER_NOT_PAYABLE");
 
     const accountant = await signedInStaff(["accountant"]);
     const queue = await accountant.client.get(`${STAFF}/receipts`);

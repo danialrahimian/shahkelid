@@ -88,21 +88,11 @@ export const submitCardTransfer = async (
   input: z.output<typeof cardTransferInput>,
   image: { bytes: Buffer; originalName: string },
 ) => {
-  const order = await payableOrder(db, userId, orderId);
-
   const [card] = await db
     .select()
     .from(paymentCards)
     .where(and(eq(paymentCards.id, input.destinationCardId), eq(paymentCards.isActive, true)));
   if (!card) throw notFound("No such card");
-
-  const [waiting] = await db
-    .select({ id: payments.id })
-    .from(payments)
-    .where(and(eq(payments.orderId, order.id), eq(payments.status, "pending_review")));
-  if (waiting) {
-    throw new ApiError(409, "ORDER_NOT_PAYABLE", "A receipt for this order is already waiting for review");
-  }
 
   const imageHash = sha256(image.bytes);
   const earlier = await db
@@ -117,9 +107,10 @@ export const submitCardTransfer = async (
   const flags: ReceiptFlag[] = [];
   if (earlier.some((row) => row.imageSha256 === imageHash)) flags.push("duplicate_image");
   if (earlier.some((row) => row.trackingNumber === input.trackingNumber)) flags.push("duplicate_tracking");
-  if (input.claimedAmountToman !== order.totalToman) flags.push("amount_mismatch");
 
   const paymentId = await db.transaction(async (tx) => {
+    const order = await payableOrder(tx, userId, orderId);
+    if (input.claimedAmountToman !== order.totalToman) flags.push("amount_mismatch");
     const file = await savePrivateImage(tx, {
       bytes: image.bytes,
       purpose: "receipt",

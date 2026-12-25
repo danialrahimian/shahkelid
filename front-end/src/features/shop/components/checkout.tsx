@@ -35,10 +35,15 @@ const ICONS: Record<CheckoutMethod, typeof CreditCard> = {
   nowpayments: Bitcoin,
 };
 
-export const Checkout = ({ plan, renewSubscriptionId }: { plan: PublicPlan; renewSubscriptionId?: string }) => {
+export const Checkout = ({ plan, renewSubscriptionId, existingOrder }: {
+  plan: PublicPlan;
+  renewSubscriptionId?: string;
+  existingOrder?: OrderView;
+}) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const methods = useShopPaymentMethodsQuery();
+  const free = plan.priceToman === 0;
+  const methods = useShopPaymentMethodsQuery(undefined, { skip: free, refetchOnMountOrArgChange: true });
   const [chosen, setChosen] = React.useState<CheckoutMethod>();
   const [order, setOrder] = React.useState<OrderView>();
   const [idempotencyKey] = React.useState(() => crypto.randomUUID());
@@ -50,7 +55,7 @@ export const Checkout = ({ plan, renewSubscriptionId }: { plan: PublicPlan; rene
 
   const available = methods.data ?? [];
   // The first way to pay is chosen until the buyer picks another.
-  const method = chosen ?? available[0]?.method ?? "zarinpal";
+  const method = available.find((view) => view.method === chosen)?.method ?? available[0]?.method;
 
   const describe = (view: CheckoutMethodView) => {
     const rate = "rateTomanPerUsdt" in view ? t("shop.checkout.rate", { rate: formatToman(view.rateTomanPerUsdt) }) : "";
@@ -68,7 +73,8 @@ export const Checkout = ({ plan, renewSubscriptionId }: { plan: PublicPlan; rene
 
   const goOn = async () => {
     try {
-      const current = order ?? (await createOrder({ planId: plan.id, idempotencyKey, renewSubscriptionId }).unwrap());
+      if (!free && !method) return;
+      const current = existingOrder ?? order ?? (await createOrder({ planId: plan.id, idempotencyKey, renewSubscriptionId }).unwrap());
       setOrder(current);
       // A free plan is paid the moment it is ordered: straight to its page.
       if (current.status !== "pending") {
@@ -101,7 +107,7 @@ export const Checkout = ({ plan, renewSubscriptionId }: { plan: PublicPlan; rene
 
   return (
     <div className="space-y-6">
-      <section className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-muted/50 p-4">
+      {!existingOrder && <section className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-muted/50 p-4">
         <div>
           <p className="font-semibold">{plan.name}</p>
           <p className="text-sm text-muted-foreground">
@@ -113,7 +119,7 @@ export const Checkout = ({ plan, renewSubscriptionId }: { plan: PublicPlan; rene
           <p className="text-xs text-muted-foreground">{t("shop.checkout.total")}</p>
           <p className="text-xl font-bold tabular-nums">{formatToman(plan.priceToman)}</p>
         </div>
-      </section>
+      </section>}
 
       {showCardForm ? (
         <CardTransferForm
@@ -123,11 +129,12 @@ export const Checkout = ({ plan, renewSubscriptionId }: { plan: PublicPlan; rene
         />
       ) : (
         <>
-          <fieldset className="space-y-3">
+          {!free && <fieldset disabled={busy} className="space-y-3">
             <legend className="mb-2 text-sm font-medium">{t("shop.checkout.method")}</legend>
             {methods.isLoading ? (
               <p className="text-sm text-muted-foreground">{t("common.loading")}</p>
             ) : (
+              !method ? <p role="status">{t("shop.checkout.unavailable")}</p> :
               available.map((view) => {
                 const Icon = ICONS[view.method];
                 const { title, hint } = describe(view);
@@ -156,19 +163,19 @@ export const Checkout = ({ plan, renewSubscriptionId }: { plan: PublicPlan; rene
                 );
               })
             )}
-          </fieldset>
+          </fieldset>}
 
           <button
             type="button"
             onClick={() => void goOn()}
-            disabled={busy || methods.isLoading}
+            disabled={busy || (!free && (!method || methods.isLoading))}
             className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground hover:bg-primary/90 focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none disabled:opacity-50"
           >
             {busy
               ? redirecting
                 ? t("shop.checkout.redirecting")
                 : t("common.loading")
-              : method === "card_transfer"
+              : free || method === "card_transfer"
                 ? t("shop.checkout.continue")
                 : t("shop.checkout.pay", { amount: formatToman(plan.priceToman) })}
           </button>
