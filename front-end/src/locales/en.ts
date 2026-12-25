@@ -240,6 +240,7 @@ export const en: SameShape<typeof fa> = {
       total: "Amount to pay",
       method: "Choose how to pay",
       zarinpal: "Pay online",
+      unavailable: "No payment method is available right now. Please try again later.",
       zarinpalHint: "With any Shetab bank card, through Zarinpal. The service is ready at once.",
       card: "Card to card",
       cardHint: "Transfer to a card and send the receipt. The service is ready once the receipt is approved.",
@@ -286,6 +287,7 @@ export const en: SameShape<typeof fa> = {
     },
     order: {
       title: "Order {{number}}",
+      serviceDeleted: "This service has been deleted.",
       waitingPayment: "This order is waiting for payment.",
       checking: "Checking the payment…",
       review: "Your receipt arrived and is being reviewed. The result appears here; there is no need to keep this page open.",

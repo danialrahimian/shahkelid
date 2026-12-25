@@ -140,7 +140,7 @@ case "${1:-help}" in
       [ "$answer" = "yes" ] || { echo "Nothing changed."; exit 1; }
     fi
 
-    compose stop web app worker
+    compose stop web panel app worker
     compose exec -T "${restore_env[@]}" backup restore.sh "${what[@]}" --yes < /dev/null
 
     # The key that came with the backup opens what its database keeps sealed.

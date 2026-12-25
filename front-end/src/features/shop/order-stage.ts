@@ -15,9 +15,14 @@ export type Stage =
   | "ready"
   | "renewed"
   | "failed"
-  | "expired";
+  | "expired"
+  | "refunded"
+  | "deleted";
 
 export const stageOf = (order: OrderView): Stage => {
+  if (order.status === "refunded") return "refunded";
+  if (order.status === "failed") return "failed";
+  if (order.subscription?.status === "deleted") return "deleted";
   // A renewal's subscription (and link) exists from the start: it is done
   // only when the order is, i.e. when the panel has the new date and volume.
   if (order.kind === "renewal") {

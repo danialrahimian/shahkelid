@@ -44,3 +44,24 @@ func TestPruneDeletedKeepsTheRecentAndTheLive(t *testing.T) {
 		t.Fatal("the subscription row itself is kept")
 	}
 }
+
+func TestPendingMembersKeepRenewedTermsAfterPlanEdit(t *testing.T) {
+	s := testdb.Open(t)
+	ctx := context.Background()
+	panel := testdb.Panel(t, s, "New", "https://new.test")
+	id, _ := testdb.Subscription(t, s, testdb.Sub{
+		PlanID: testdb.Plan(t, s), Status: "on_hold",
+		Copies: []testdb.Copy{{PanelID: panel}},
+	})
+	if _, err := s.Pool.Exec(ctx, `update subscriptions set traffic_reset = 'weekly',
+		on_hold_duration_seconds = 60 * 86400 where id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.PendingMembers(ctx, []string{id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].DurationSeconds != 60*86400 || rows[0].TrafficReset != "weekly" {
+		t.Fatalf("expected renewed terms on the new panel, got %+v", rows)
+	}
+}

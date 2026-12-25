@@ -15,6 +15,7 @@ import type { Db, Executor } from "../../platform/db/client";
 import { auditBy, type StaffActor } from "../../platform/http/actor";
 import { ApiError, notFound } from "../../platform/http/api-error";
 import { writeAudit } from "../access/audit";
+import { orderItems, orders } from "../billing/schema";
 import { planGroups, plans } from "../catalog/schema";
 import { panels } from "../infrastructure/schema";
 import { findPanel, panelFailure } from "../infrastructure/service";
@@ -284,6 +285,15 @@ export const deleteGroup = async (db: Db, actor: StaffActor, id: string) =>
     if (before.subscriptions > 0) {
       throw new ApiError(409, "CONFLICT", `${before.subscriptions} customers have this group`);
     }
+    // An edited plan may no longer mention a group that an outstanding
+    // order still needs. Keep it until the subscription takes over.
+    const [waiting] = await tx.select({ id: orders.id }).from(orders)
+      .innerJoin(orderItems, eq(orderItems.orderId, orders.id))
+      .where(and(
+        inArray(orders.status, ["pending", "paid"]),
+        sql`(${orderItems.planSnapshot} -> 'groupIds') ? ${id}`,
+      )).limit(1);
+    if (waiting) throw new ApiError(409, "CONFLICT", "An outstanding order still needs this group");
     // Deleted subscriptions may still name it; they no longer need it.
     await tx.delete(subscriptionGroups).where(eq(subscriptionGroups.groupId, id));
     await tx.delete(groups).where(eq(groups.id, id));

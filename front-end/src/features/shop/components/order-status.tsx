@@ -1,18 +1,15 @@
-import type { OrderView } from "@shah-kelid/contracts";
 import { CheckCircle2, Clock, Loader2, XCircle } from "lucide-react";
 import * as React from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
-import { toast } from "sonner";
 
-import { useShopOrderQuery, useShopPayZarinpalMutation } from "@/api/shop";
+import { useShopOrderQuery } from "@/api/shop";
 import { QrLink } from "@/components/ui/qr-link";
 import { paths } from "@/config/paths";
-import { errorText } from "@/lib/error-text";
 import { formatNumber, formatToman } from "@/lib/format";
 
 import { pollEvery, stageOf } from "../order-stage";
-import { CardTransferForm } from "./card-transfer-form";
+import { Checkout } from "./checkout";
 import { UsdtPayment } from "./usdt-payment";
 
 /**
@@ -38,35 +35,6 @@ const Headline = ({ icon: Icon, tone, children }: { icon: typeof Clock; tone: st
     <span>{children}</span>
   </p>
 );
-
-/** Paying again after a failure: online again, or by card. */
-const PayAgain = ({ order }: { order: OrderView }) => {
-  const { t } = useTranslation();
-  const [payZarinpal, { isLoading }] = useShopPayZarinpalMutation();
-  const [byCard, setByCard] = React.useState(false);
-
-  if (byCard) return <CardTransferForm orderId={order.id} amountToman={order.totalToman} onSent={() => setByCard(false)} />;
-  return (
-    <div className="flex flex-wrap gap-2">
-      <button
-        type="button"
-        disabled={isLoading}
-        onClick={() =>
-          void payZarinpal(order.id)
-            .unwrap()
-            .then(({ payUrl }) => window.location.assign(payUrl))
-            .catch((error: unknown) => toast.error(errorText(error)))
-        }
-        className="inline-flex h-10 items-center rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
-      >
-        {t("shop.order.payAgain")} · {t("shop.checkout.zarinpal")}
-      </button>
-      <button type="button" onClick={() => setByCard(true)} className="inline-flex h-10 items-center rounded-md border px-4 text-sm hover:bg-accent">
-        {t("shop.checkout.card")}
-      </button>
-    </div>
-  );
-};
 
 export const OrderStatus = ({ orderId }: { orderId: string }) => {
   const { t } = useTranslation();
@@ -152,8 +120,12 @@ export const OrderStatus = ({ orderId }: { orderId: string }) => {
                 ? order.payment.failureReason
                 : t(`shop.order.reasons.${reasonKey(order.payment?.failureReason ?? null, order.payment?.status)}`)}
             </p>
-            {order.status === "pending" ? <PayAgain order={order} /> : null}
+            {order.status === "pending" ? <Checkout plan={order.plan} existingOrder={order} /> : null}
           </>
+        ) : stage === "deleted" || stage === "refunded" ? (
+          <Headline icon={XCircle} tone="text-muted-foreground">
+            {stage === "deleted" ? t("shop.order.serviceDeleted") : t("shop.orders.status.refunded")}
+          </Headline>
         ) : stage === "expired" ? (
           <>
             <Headline icon={XCircle} tone="text-muted-foreground">
@@ -168,14 +140,14 @@ export const OrderStatus = ({ orderId }: { orderId: string }) => {
             <Headline icon={Clock} tone="">
               {t("shop.order.waitingPayment")}
             </Headline>
-            <PayAgain order={order} />
+            <Checkout plan={order.plan} existingOrder={order} />
           </>
         )}
       </div>
 
-      {order.payment?.status === "succeeded" ? (
+      {order.payment?.status === "succeeded" || order.invoiceNumber ? (
         <dl className="grid gap-3 text-sm sm:grid-cols-2">
-          {order.payment.refId ? (
+          {order.payment?.refId ? (
             <div>
               <dt className="text-muted-foreground">{t("shop.order.refId")}</dt>
               <dd dir="ltr" className="text-start font-mono">

@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 
 import { expireLapsedOrders } from "../src/modules/billing/orders";
-import { orders, payments } from "../src/modules/billing/schema";
+import { orderItems, orders, payments } from "../src/modules/billing/schema";
 import { planGroups } from "../src/modules/catalog/schema";
 import { runProvisionJob, runRenewalJob } from "../src/modules/provisioning/worker";
 import { provisionSubscription } from "../src/modules/provisioning/provision";
@@ -257,6 +257,15 @@ describe("A card-to-card payment, state by state", () => {
     assert.equal(second.data.error.code, "ORDER_NOT_PAYABLE");
   });
 
+  it("Accepts only one of two simultaneous receipts for one order", async () => {
+    const buyer = await signedInCustomer(emails);
+    const order = await anOrder(buyer, (await aStore()).planId);
+    await aCard();
+    const sent = await Promise.all([sendReceipt(buyer, order.id), sendReceipt(buyer, order.id)]);
+    assert.deepEqual(sent.map((response) => response.status).sort(), [201, 409]);
+    assert.equal((await paymentsOf(order.id)).length, 1);
+  });
+
   it("When approved, then the order is paid and fulfilled, and the page shows the link once the worker has run", async () => {
     const store = await aStore();
     const { buyer, order, paymentId } = await aReceiptWaiting(store);
@@ -431,9 +440,12 @@ describe("Paid, but the service cannot be made yet", () => {
     assert.equal((await pageOf(buyer, order.id)).subscription?.status, "provisioning");
   });
 
-  it("When the plan has no group, then the alert says to choose its groups", async () => {
+  it("When a legacy order has no saved groups and the plan has none, the alert says to choose its groups", async () => {
     const store = await aStore();
     const { order, paymentId } = await aReceiptWaiting(store);
+    await database().update(orderItems)
+      .set({ planSnapshot: sql`${orderItems.planSnapshot} - 'groupIds'` })
+      .where(eq(orderItems.orderId, order.id));
     await database().delete(planGroups).where(eq(planGroups.planId, store.planId));
 
     await review(paymentId, "approve");

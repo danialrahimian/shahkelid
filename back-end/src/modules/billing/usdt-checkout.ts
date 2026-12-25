@@ -55,10 +55,9 @@ export const startUsdtTron = async (db: Db, userId: string, orderId: string): Pr
   if (!isUsdtConfigured()) throw new ApiError(409, "METHOD_UNAVAILABLE", "USDT on TRON is not set up");
   const rate = await freshRate(db);
   if (!rate) throw new ApiError(503, "RATE_UNAVAILABLE", "No fresh USDT rate");
-  const order = await payableOrder(db, userId, orderId);
-  const base = baseUnits(order.totalToman, rate.bidToman);
-
   return db.transaction(async (tx) => {
+    const order = await payableOrder(tx, userId, orderId);
+    const base = baseUnits(order.totalToman, rate.bidToman);
     const [payment] = await tx
       .insert(payments)
       .values({ orderId: order.id, userId, method: "usdt_tron", status: "pending", amountToman: order.totalToman })
@@ -139,7 +138,10 @@ const recordAndMatch = async (db: Db, transfer: IncomingTransfer, blockNumber: n
 
     // Paid before its invoice expired (by the block's time, not ours: the
     // scan may run late). That counts, even if the invoice has since closed.
-    const onTime = candidates.find((candidate) => transfer.blockTime <= candidate.invoice.expiresAt);
+    // Amounts can be reused after a quote closes. A delayed scan must
+    // never assign an older transfer to a newly issued invoice.
+    const issued = candidates.filter(({ payment }) => payment.createdAt <= transfer.blockTime);
+    const onTime = issued.find(({ invoice }) => transfer.blockTime <= invoice.expiresAt);
     if (onTime) {
       const settled = await settlePayment(tx, onTime.payment.id, { refId: transfer.txHash, payload: { from: transfer.from } });
       await tx
@@ -163,7 +165,7 @@ const recordAndMatch = async (db: Db, transfer: IncomingTransfer, blockNumber: n
       return "unmatched" as const;
     }
 
-    const late = candidates[0];
+    const late = issued[0];
     await tx
       .update(cryptoTransfers)
       .set({ match: late ? "late" : "unmatched", suspectedPaymentId: late?.payment.id ?? null })

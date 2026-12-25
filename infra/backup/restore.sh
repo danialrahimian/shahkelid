@@ -12,7 +12,7 @@
 # SK_S3_REPOSITORY and its keys come from the panel's settings, or are given
 # by the command when this server has none yet.
 #
-# Stop the app and the worker first (`shahkelid restore` does), so nothing
+# Stop web, panel, app and worker first (`shahkelid restore` does), so nothing
 # writes while the database is being replaced.
 set -eu
 [ -f /etc/backup.env ] && . /etc/backup.env
@@ -45,6 +45,11 @@ usage() {
 if [ "${1:-}" = "--list" ]; then
   RESTIC_REPOSITORY=$(repository_for "${2:-local}") exec restic snapshots --host shah-kelid
 fi
+
+# Share the backup job's lock, including while extracting the archive.
+# Two restores must never share a scratch directory or replace data together.
+exec 9> /var/lib/backup/run.lock
+flock 9
 
 TARGET=/var/lib/backup/restore
 rm -rf "$TARGET"
@@ -81,6 +86,10 @@ fi
 
 [ -f "$DUMP" ] || { echo "The backup holds no database dump" >&2; exit 1; }
 
+# Read the complete dump before touching the current database. A truncated
+# download can have a valid header and still fail part-way through its data.
+pg_restore --exit-on-error --no-owner --file=/dev/null "$DUMP"
+
 # A clean database rather than dropping tables one by one: the audit log
 # refuses deletes by design, and a fresh database cannot keep stray rows.
 echo "Replacing database $PGDATABASE"
@@ -88,12 +97,15 @@ psql -v ON_ERROR_STOP=1 -d postgres -c "drop database if exists \"$PGDATABASE\" 
 psql -v ON_ERROR_STOP=1 -d postgres -c "create database \"$PGDATABASE\" owner \"$PGUSER\""
 pg_restore --exit-on-error --no-owner --dbname="$PGDATABASE" "$DUMP"
 
-echo "Putting the files back"
-find /data/files -mindepth 1 -delete
 if [ -d "$RESTORED_FILES" ]; then
+  echo "Putting the files back"
+  find /data/files -mindepth 1 -delete
   cp -a "$RESTORED_FILES/." /data/files/
+  chown -R 1000:1000 /data/files
+else
+  # Large Telegram backups intentionally omit receipts and attachments.
+  echo "This backup has no private files. Existing files were kept. Use a full backup to recover missing files." >&2
 fi
-chown -R 1000:1000 /data/files
 
 # Backups made before M11 carry no key: the server's own stays.
 rm -f /control/restored-keys.env

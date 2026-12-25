@@ -35,10 +35,10 @@ const makeOn = async (db: Db, subscription: SubscriptionRow, plan: typeof plans.
       groupIds: member.groupIds,
       dataLimitBytes,
       deviceLimit: subscription.deviceLimit,
-      trafficReset: plan.trafficReset,
+      trafficReset: subscription.trafficReset ?? plan.trafficReset,
       note: `shah-kelid ${subscription.id}`,
       startsOnFirstUse: true,
-      durationSeconds: plan.durationDays * 86400,
+      durationSeconds: subscription.onHoldDurationSeconds ?? plan.durationDays * 86400,
       startsAtLatest: new Date(Date.now() + config.provisioning.firstUseDeadlineDays * 86400_000),
     }));
   await saveMember(db, member, memberFromPanel(user));
@@ -113,7 +113,7 @@ export const provisionSubscription = async (db: Db, id: string): Promise<Provisi
       await notifyCustomer(tx, subscription.userId, "subscription_ready", {
         plan_name: plan.name,
         volume: format.gb(subscription.dataLimitBytes),
-        days: format.days(plan.durationDays),
+        days: format.days(subscription.onHoldDurationSeconds === null ? plan.durationDays : subscription.onHoldDurationSeconds / 86400),
         link: linkFor(subscription.accessToken, primary?.subscriptionBaseUrl ?? null),
         account_url: siteUrl.account(),
       });

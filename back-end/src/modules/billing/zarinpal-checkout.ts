@@ -6,7 +6,7 @@ import type { Db } from "../../platform/db/client";
 import { ApiError } from "../../platform/http/api-error";
 import { users } from "../identity/schema";
 import { alertStaff } from "../notifications/alerts";
-import { payableOrder, settlePayment, type PaymentRow } from "./orders";
+import { beginGatewayPayment, settlePayment, type PaymentRow } from "./orders";
 import { orders, payments } from "./schema";
 import { GatewayRejectedError, GatewayUnavailableError, isZarinpalSetUp, zarinpal } from "./zarinpal";
 
@@ -25,13 +25,8 @@ export const callbackUrl = () => `${config.provisioning.publicUrl}/api/v1/paymen
 
 export const startZarinpal = async (db: Db, userId: string, orderId: string) => {
   if (!isZarinpalSetUp()) throw new ApiError(409, "METHOD_UNAVAILABLE", "Zarinpal is not set up");
-  const order = await payableOrder(db, userId, orderId);
+  const { order, payment } = await beginGatewayPayment(db, userId, orderId, "zarinpal");
   const [customer] = await db.select({ email: users.email }).from(users).where(eq(users.id, userId));
-
-  const [payment] = await db
-    .insert(payments)
-    .values({ orderId: order.id, userId, method: "zarinpal", amountToman: order.totalToman })
-    .returning();
 
   try {
     const { authority, payUrl } = await zarinpal().request({

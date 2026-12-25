@@ -118,6 +118,9 @@ async function storeSession(
 ) {
   try {
     const { data } = await answer;
+    // Orders, links, invoices and staff queries are keyed by arguments,
+    // not by the session cookie. Drop them when leaving the account.
+    if (data.status === "signed_out") dispatch(api.util.resetApiState());
     dispatch(setAccountSession(data));
   } catch {
     // The mutation's own caller shows the error.
