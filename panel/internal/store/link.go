@@ -29,7 +29,10 @@ type LinkSubscription struct {
 // LinkPanel is one of a subscription's panels, for its link.
 type LinkPanel struct {
 	PanelID string
+	UserID  *int64
+	BaseURL string
 	URL     string
+	Status  string
 }
 
 // gone are the statuses whose link is not served.
@@ -55,18 +58,36 @@ func (s *Store) SubscriptionByToken(ctx context.Context, token string) (LinkSubs
 		return x, err
 	}
 	rows, err := s.Pool.Query(ctx, `
-		select panel_id::text, panel_subscription_url
-		from subscription_panels
-		where subscription_id = $1 and panel_subscription_url is not null
-		order by (panel_id = $2::uuid) desc, created_at, panel_id`, x.ID, x.MainPanelID)
+		select m.panel_id::text, m.panel_user_id::bigint, p.base_url, coalesce(m.panel_subscription_url, '')
+		from subscription_panels m join panels p on p.id = m.panel_id
+		where m.subscription_id = $1 and (m.panel_subscription_url is not null or m.panel_user_id is not null)
+		order by (m.panel_id = $2::uuid) desc, m.created_at, m.panel_id`, x.ID, x.MainPanelID)
 	if err != nil {
 		return x, err
 	}
 	x.Panels, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (LinkPanel, error) {
-		var p LinkPanel
-		return p, row.Scan(&p.PanelID, &p.URL)
+		p := LinkPanel{Status: x.Status}
+		return p, row.Scan(&p.PanelID, &p.UserID, &p.BaseURL, &p.URL)
 	})
 	return x, err
+}
+
+// RepairLink updates only the observed URL. A concurrent rotation or deletion wins.
+func (s *Store) RepairLink(ctx context.Context, id, token string, p LinkPanel, replacement string) (bool, error) {
+	tag, err := s.Pool.Exec(ctx, `
+		with repaired as (
+			update subscription_panels m set panel_subscription_url = $5, updated_at = now()
+			from subscriptions s
+			where m.subscription_id = $1 and m.panel_id = $2 and coalesce(m.panel_subscription_url, '') = $3
+				and m.panel_user_id = $4 and s.id = m.subscription_id and s.access_token = $6
+				and not (s.status::text = any($7))
+			returning m.subscription_id
+		), mirrored as (
+			update subscriptions set panel_subscription_url = $5, updated_at = now()
+			where id in (select subscription_id from repaired) and panel_id = $2
+		)
+		select 1 from repaired`, id, p.PanelID, p.URL, p.UserID, replacement, token, gone)
+	return tag.RowsAffected() == 1, err
 }
 
 // GroupSource is a panel group one of the customer's groups takes.

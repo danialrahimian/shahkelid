@@ -293,6 +293,22 @@ func TestAGroupChangeReachesExistingCustomers(t *testing.T) {
 	if err != nil || again.Aligned != 0 || again.Made != 0 {
 		t.Fatalf("a sync after that finds nothing to align: %+v, %v", again, err)
 	}
+	// Group drift and an externally rotated token are reflected on the next sync.
+	w.a.Mu.Lock()
+	w.a.Users[username].GroupIDs = []int64{2}
+	w.a.Users[username].Token = "rotated"
+	w.a.Mu.Unlock()
+	if _, err := sync.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.a.User(username).GroupIDs; len(got) != 1 || got[0] != 7 {
+		t.Fatalf("drift: %v", got)
+	}
+	row := testdb.Row(t, w.s, `select panel_subscription_url from subscriptions where id = $1`, id)
+	if row["panel_subscription_url"] != w.a.URL()+"/sub/rotated" {
+		t.Fatal(row)
+	}
+
 }
 
 func TestPanelUsersNotOursAreLeftAlone(t *testing.T) {
@@ -325,7 +341,7 @@ func TestReadsManyUsersPageByPage(t *testing.T) {
 		ids = append(ids, id)
 	}
 	sync := newSyncer(w.s)
-	sync.PageSize = 7
+	sync.PageSize = 100 // panel caps responses at 7
 
 	result, err := sync.Run(ctx)
 	if err != nil {

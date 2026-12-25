@@ -276,3 +276,21 @@ func TestDatesWithoutAZoneAreUTC(t *testing.T) {
 		t.Fatalf("user %+v", user)
 	}
 }
+
+func TestSignedSubscriptionURL(t *testing.T) {
+	got, err := pasarguard.SubscriptionTarget("https://panel.test/sub/t%2Fx/?sig=a%2Bb#title", "/usage", "period=day")
+	if err != nil || got != "https://panel.test/sub/t%2Fx/usage?sig=a%2Bb&period=day" {
+		t.Fatalf("%s %v", got, err)
+	}
+}
+
+func TestNoDashboardAsSubscription(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"users":[{"id":1,"username":"sk_a","subscription_url":""}],"total":1}`))
+	}))
+	defer server.Close()
+	client := pasarguard.New(server.URL, pasarguard.Credentials{Kind: "api_key", APIKey: "key"}, nil)
+	if _, _, err := client.ListUsers(ctx, 0, 1); err == nil {
+		t.Fatal("accepted missing URL")
+	}
+}

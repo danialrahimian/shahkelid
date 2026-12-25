@@ -7,9 +7,9 @@ as the Node app:
   subscription is on is asked at once, and the answers come back as one,
   shaped by the customer's groups: hosts picked, renamed (PasarGuard's
   variables filled in from the whole subscription) and ordered, in the
-  format the app reads. Apps built on Xray-core (v2rayNG, v2rayN,
-  Streisand, Happ, v2RayTun…) get full Xray configs where their version
-  reads them, so fragment, noise, mux and xhttp settings reach them. The
+  format the app reads. The first usable panel's User-Agent rules decide
+  the format. When a second panel chooses a different format, the service
+  requests the matching manual format from it. A refusal is respected. The
   link's page, `/info` and `/apps` are passed to the Node app.
 - **The usage sync**, every few minutes. Every active panel's users are
   read in parallel; volume, time and status are worked out in memory (one
@@ -46,12 +46,29 @@ after asking `GET /internal/tls-ask?domain=` here (200 only for a
 subscription domain or a panel's own), and serves only `/s/…` on it.
 `/s/_check` answers a fixed text, for the staff page's check.
 
-Every app is served what it reads: base64 or plain links (with the header
-lines PasarGuard may write into the body kept, and the panel's address in
-them swapped for the shop's), Xray JSON, sing-box (outbounds and
-endpoints), Clash/Mihomo, Outline. Customers whose service has stopped
-still get the notice configs the panel gives them. `HEAD` is answered
-from a `GET` to the panel (PasarGuard answers `GET` only). Requests are
+## Refresh and recovery
+
+Both clients request `GET /api/users?load_sub=true&sort=username` with
+offset and limit. PasarGuard otherwise returns an empty `subscription_url`.
+The sync advances by the actual page size and discards an incomplete
+scan. Changes to remote links are stored without rotating the public
+`/s/{token}`. Only an explicit shop revocation changes that token.
+
+A missing URL, an old dashboard URL or a 404/410 triggers one lookup by
+username. Both username and panel user ID must match. The repair checks
+the public token and the URL it saw before writing. A successful repair
+retries the request. During outages the in-memory fallback is scoped to
+the same public path, panel URL, subscription status and device headers.
+
+The public formats are `links`, `links_base64`, `xray`, `sing_box`,
+`clash`, `clash_meta`, `outline` and `wireguard`. Outline holds one
+Shadowsocks proxy. WireGuard merges tunnel files in a ZIP. The `raw`
+response applies group selection to the panel's browser-visible links.
+If a restricted selection cannot be evaluated, clients get a temporary
+error so they can keep their last profile. A root `HEAD` uses PasarGuard's
+`HEAD` with a `GET` fallback on 405. Named formats use `GET`.
+
+Requests are
 limited per address and link (120 a minute), and ten times that per
 address across links, as mobile carriers put many customers behind one
 address.

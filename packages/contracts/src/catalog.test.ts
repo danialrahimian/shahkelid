@@ -25,6 +25,13 @@ describe("Panels", () => {
     assert.equal(codeOf(panelInput.safeParse({ ...aPanel, baseUrl: "ftp://panel.example.com" })), "URL_INVALID");
   });
 
+  it("rejects credentials, queries and fragments on base addresses", () => {
+    for (const url of ["https://user:pw@host", "https://host/path?q=1", "https://host/#/dashboard"]) {
+      assert.equal(codeOf(panelInput.safeParse({ ...aPanel, baseUrl: url })), "URL_INVALID");
+      assert.equal(codeOf(panelInput.safeParse({ ...aPanel, subscriptionBaseUrl: url })), "URL_INVALID");
+    }
+  });
+
   it("When no subscription domain is given, then it is null (the API's own address is used)", () => {
     assert.equal(panelInput.parse({ ...aPanel, subscriptionBaseUrl: "" }).subscriptionBaseUrl, null);
   });

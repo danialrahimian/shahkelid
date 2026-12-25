@@ -19,8 +19,6 @@ begin
   end if;
 end $$;
 
-insert into locations (code, name_fa, name_en) values ('DE-LOAD', 'آلمان', 'Germany');
-
 insert into panels (name, driver, base_url, credentials_enc, is_active)
 values ('load-test panel', 'pasarguard', 'http://fake-panel:8080', '\x00', false);
 
@@ -28,22 +26,17 @@ insert into plans (slug, name, duration_days, price_toman, data_limit_bytes, dev
 values ('load-monthly-50', 'ماهانه ۵۰ گیگ', 30, 150000, 53687091200, 2, true),
        ('load-quarter-150', 'سه‌ماهه ۱۵۰ گیگ', 90, 390000, 161061273600, 3, true);
 
-insert into servers (panel_id, location_id, name, host, capacity_users, panel_group_id)
-select p.id, l.id, 'de-load-1', 'de1.example.com', 20000, 2
-from panels p, locations l where p.name = 'load-test panel' and l.code = 'DE-LOAD';
-
 insert into users (email, email_normalized, referral_code, display_name, created_at, last_login_at)
 select 'load' || g || '@example.com', 'load' || g || '@example.com', 'LD' || lpad(g::text, 8, '0'),
        'مشتری ' || g, now() - (random() * 365 || ' days')::interval, now() - (random() * 30 || ' days')::interval
 from generate_series(1, 10000) g;
 
 -- One service each.
-insert into subscriptions (user_id, plan_id, panel_id, server_id, panel_username, access_token,
+insert into subscriptions (user_id, plan_id, panel_id, panel_username, access_token,
                            status, data_limit_bytes, used_bytes, expires_at, panel_subscription_url, created_at)
 select u.id,
        (select id from plans where slug = case when g % 4 = 0 then 'load-quarter-150' else 'load-monthly-50' end),
        (select id from panels where name = 'load-test panel'),
-       (select id from servers where name = 'de-load-1'),
        'sk_load_' || g,
        'lt' || md5(g::text),
        s.status::subscription_status,
@@ -63,6 +56,13 @@ cross join lateral (select case
     when g % 10 = 1 then 'expired'
     when g % 10 = 2 then 'limited'
     else 'active' end as status) s;
+
+-- The link handler reads copies from subscription_panels.
+insert into subscription_panels (subscription_id, panel_id, panel_subscription_url, panel_status,
+                                 data_limit_bytes, used_bytes, expires_at, group_ids)
+select s.id, p.id, s.panel_subscription_url, s.status::text,
+       s.data_limit_bytes, s.used_bytes, s.expires_at, array[2]
+from subscriptions s join panels p on p.id = s.panel_id where p.name = 'load-test panel';
 
 -- A year of paid orders: two thirds of customers, one to four each.
 insert into orders (user_id, kind, status, subtotal_toman, total_toman, expires_at, paid_at, fulfilled_at, created_at, subscription_id)

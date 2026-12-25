@@ -1,9 +1,11 @@
 package configs
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -25,10 +27,12 @@ const (
 	Clash
 	// Outline is one Shadowsocks config as JSON (PasarGuard's "outline").
 	Outline
+	// WireGuard is a ZIP of single-tunnel configurations.
+	WireGuard
 )
 
 func (f Format) String() string {
-	return [...]string{"unknown", "links", "xray", "sing-box", "clash", "outline"}[f]
+	return [...]string{"unknown", "links", "xray", "sing-box", "clash", "outline", "wireguard"}[f]
 }
 
 func linesOf(text string) []string {
@@ -78,6 +82,7 @@ var proxyTypes = map[string]bool{
 // parsed is one answer, read: its format, its configs with their
 // fingerprints, and what the configs sit in.
 type parsed struct {
+	tunnels []*zip.File
 	format  Format
 	configs []Fingerprint
 	// Links: the lines, whether the answer was base64, and the lines that
@@ -108,13 +113,20 @@ func decodeJSON(body string) (any, bool) {
 	if err := decoder.Decode(&value); err != nil {
 		return nil, false
 	}
-	if decoder.More() {
+	if decoder.Decode(new(any)) != io.EOF {
 		return nil, false
 	}
 	return value, true
 }
 
+// Detect identifies a profile before combining answers from independent panels.
+func Detect(body string) Format { return parse(body).format }
+
 func parse(body string) parsed {
+	if strings.HasPrefix(body, "PK") && len(body) >= 4 && (body[2] == 3 || body[2] == 5) {
+		return wireGuardAnswer(body)
+	}
+	body = strings.TrimPrefix(body, "\ufeff")
 	if decoded, ok := decodeBase64(body); ok {
 		if answer, ok := linksAnswer(decoded, true); ok {
 			return answer

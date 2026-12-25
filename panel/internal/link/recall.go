@@ -56,6 +56,16 @@ func (r *recall) put(key string, a *answer) {
 	}
 }
 
+func (r *recall) forget(key string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if e := r.byKey[key]; e != nil {
+		r.bytes -= len(e.Value.(*remembered).body) + len(key)
+		r.order.Remove(e)
+		delete(r.byKey, key)
+	}
+}
+
 func (r *recall) get(key string) (*remembered, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -67,5 +77,6 @@ func (r *recall) get(key string) (*remembered, bool) {
 	if r.now().Sub(m.at) > r.maxAge {
 		return nil, false
 	}
+	r.order.MoveToFront(e)
 	return m, true
 }

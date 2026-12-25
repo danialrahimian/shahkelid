@@ -1,6 +1,11 @@
 package link
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
+
+var metaClient = regexp.MustCompile(`(?i)mihomo|clash[ ._-]*meta|flclash|clash-verge|stash`)
 
 // routes are the parts of a link PasarGuard answers (app/routers/
 // subscription.py): the page's own (info, raw, apps, usage) and each
@@ -14,7 +19,7 @@ var routes = map[string]bool{
 // shaped are the parts whose answer is a list of configs, shaped by the
 // customer's groups like the link itself.
 var shaped = map[string]bool{
-	"": true, "links": true, "links_base64": true, "xray": true, "sing_box": true,
+	"": true, "wireguard": true, "links": true, "links_base64": true, "xray": true, "sing_box": true,
 	"clash": true, "clash_meta": true, "outline": true,
 }
 
@@ -24,5 +29,5 @@ var shaped = map[string]bool{
 // panel's own rules (by app and version) choose the format, as they would
 // for its own link.
 func wantsPage(accept string) bool {
-	return strings.Contains(accept, "text/html")
+	return strings.Contains(strings.ToLower(accept), "text/html")
 }

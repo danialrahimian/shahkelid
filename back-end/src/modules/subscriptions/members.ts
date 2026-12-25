@@ -235,15 +235,16 @@ export const reconcile = async (db: Db, subscriptionId: string) => {
 export const refreshSubscription = async (db: Db, subscription: Pick<SubscriptionRow, "id" | "panelUsername">) => {
   const members = await membersOf(db, subscription.id);
   const failures: unknown[] = [];
-  for (const member of members.filter(isMade)) {
+  const made = members.filter(isMade);
+  await Promise.all(made.map(async (member) => {
     try {
       const user = await driverFor(member.panel).getUser(subscription.panelUsername);
       await saveMember(db, member, user ? memberFromPanel(user) : { lastError: MISSING });
     } catch (error) {
       failures.push(error);
     }
-  }
+  }));
   // Every panel unreachable: nothing new is known.
-  if (failures.length > 0 && failures.length === members.filter(isMade).length) throw failures[0];
+  if (failures.length > 0 && failures.length === made.length) throw failures[0];
   await reconcile(db, subscription.id);
 };

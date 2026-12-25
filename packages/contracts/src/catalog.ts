@@ -15,7 +15,8 @@ const baseUrl = z
   .refine((value) => {
     try {
       const url = new URL(value);
-      return url.protocol === "https:" || url.protocol === "http:";
+      return (url.protocol === "https:" || url.protocol === "http:") &&
+        !url.username && !url.password && !/[?#]/.test(value);
     } catch {
       return false;
     }
@@ -61,7 +62,7 @@ export const panelInput = z.object({
   baseUrl,
   /** Our own address for customers' links, e.g. https://sub.example.com. Empty: the API's address. */
   subscriptionBaseUrl: z
-    .union([z.literal(""), baseUrl])
+    .union([z.literal(""), baseUrl], { errorMap: () => ({ message: "URL_INVALID" }) })
     .nullish()
     .transform((value) => value || null),
   credentials: panelCredentialsSchema,

@@ -2,6 +2,7 @@ package link
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strconv"
 	"strings"
@@ -170,6 +171,9 @@ func (h *Handler) plans(ctx context.Context, subscriptionID string, panelIDs []s
 			}
 		}
 		if !known {
+			if !everyHost[panelID] {
+				return nil, nil, errors.New("selected hosts unavailable")
+			}
 			out[i] = configs.Plan{KeepUnknown: true}
 			continue
 		}

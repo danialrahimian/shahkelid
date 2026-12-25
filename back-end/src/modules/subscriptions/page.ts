@@ -26,7 +26,7 @@ import { checkedAt, linkFor } from "./service";
 
 /** A browser asking for a page, as opposed to a VPN app asking for configs. */
 export const wantsPage = (req: Request) =>
-  /\btext\/html\b/.test(req.get("accept") ?? "") && /^Mozilla\//.test(req.get("user-agent") ?? "");
+  /\btext\/html\b/i.test(req.get("accept") ?? "");
 
 const TEMPLATE = readFileSync(path.join(__dirname, "page", "pgclock-pro.html"), "utf8");
 
@@ -127,6 +127,8 @@ export const pageInfo = async (db: Db, token: string) => {
  */
 export const pageApps = (link: string) => {
   const encoded = encodeURIComponent(link);
+  const add = { fa: "با دکمه‌ی افزودن، اشتراک را به برنامه اضافه کنید.", en: "Use the add button to import this subscription." };
+  const download = (url: string) => [{ name: { fa: "دانلود", en: "Download" }, url, language: "fa" }];
   const named = (scheme: string) => `${scheme}#${encodeURIComponent("Shah Kelid")}`;
   return [
     {
@@ -134,54 +136,55 @@ export const pageApps = (link: string) => {
       platform: "windows",
       recommended: true,
       description: {
-        fa: "لینک اشتراک را کپی کنید؛ در v2rayN از منوی Subscription group آن را اضافه کنید و Update subscription را بزنید.",
-        en: "Copy the subscription link; in v2rayN add it under Subscription group, then press Update subscription.",
+        fa: "لینک اشتراک را کپی کنید و در بخش Subscription group وارد کنید. سپس Update subscription را بزنید.",
+        en: "Paste the link under Subscription group, then select Update subscription.",
       },
-      download_links: [{ name: { fa: "دانلود", en: "Download" }, url: "https://github.com/2dust/v2rayN/releases/latest", language: "fa" }],
-    },
-    {
-      name: "Hiddify",
-      platform: "windows",
-      description: { fa: "با دکمه‌ی افزودن، لینک خودکار اضافه می‌شود.", en: "The add button puts the link in the app." },
-      download_links: [{ name: { fa: "دانلود", en: "Download" }, url: "https://github.com/hiddify/hiddify-app/releases/latest", language: "fa" }],
-      import_url: named(`hiddify://import/${link}`),
+      download_links: download("https://github.com/2dust/v2rayN/releases/latest"),
     },
     {
       name: "v2rayNG",
       platform: "android",
       recommended: true,
-      description: { fa: "با دکمه‌ی افزودن، لینک خودکار اضافه می‌شود.", en: "The add button puts the link in the app." },
-      download_links: [{ name: { fa: "دانلود", en: "Download" }, url: "https://github.com/2dust/v2rayNG/releases/latest", language: "fa" }],
+      description: add,
+      download_links: download("https://github.com/2dust/v2rayNG/releases/latest"),
       import_url: `v2rayng://install-config?url=${encoded}`,
-    },
-    {
-      name: "Hiddify",
-      platform: "android",
-      description: { fa: "با دکمه‌ی افزودن، لینک خودکار اضافه می‌شود.", en: "The add button puts the link in the app." },
-      download_links: [{ name: { fa: "دانلود", en: "Download" }, url: "https://github.com/hiddify/hiddify-app/releases/latest", language: "fa" }],
-      import_url: named(`hiddify://import/${link}`),
     },
     {
       name: "Streisand",
       platform: "ios",
       recommended: true,
-      description: { fa: "با دکمه‌ی افزودن، لینک خودکار اضافه می‌شود.", en: "The add button puts the link in the app." },
-      download_links: [{ name: { fa: "اپ استور", en: "App Store" }, url: "https://apps.apple.com/app/streisand/id6450534064", language: "fa" }],
+      description: add,
+      download_links: download("https://apps.apple.com/app/streisand/id6450534064"),
       import_url: `streisand://import/${link}`,
     },
-    {
+    ...["windows", "android", "macos", "linux"].map((platform) => ({
       name: "Hiddify",
-      platform: "macos",
-      description: { fa: "با دکمه‌ی افزودن، لینک خودکار اضافه می‌شود.", en: "The add button puts the link in the app." },
-      download_links: [{ name: { fa: "دانلود", en: "Download" }, url: "https://github.com/hiddify/hiddify-app/releases/latest", language: "fa" }],
+      platform,
+      description: add,
+      download_links: download("https://github.com/hiddify/hiddify-app/releases/latest"),
       import_url: named(`hiddify://import/${link}`),
-    },
+    })),
+    ...["android", "ios", "macos"].map((platform) => ({
+      name: "sing-box",
+      platform,
+      description: add,
+      download_links: download(platform === "android"
+        ? "https://play.google.com/store/apps/details?id=io.nekohasekai.sfa"
+        : "https://apps.apple.com/app/sing-box-vt/id6673731168"),
+      import_url: `sing-box://import-remote-profile?url=${encoded}`,
+    })),
+    ...["windows", "linux", "macos"].map((platform) => ({
+      name: "Clash Verge Rev",
+      platform,
+      description: add,
+      download_links: download("https://github.com/clash-verge-rev/clash-verge-rev/releases/latest"),
+      import_url: `clash://install-config?url=${encoded}${encodeURIComponent("/clash_meta")}&name=Shah%20Kelid`,
+    })),
     {
-      name: "Hiddify",
-      platform: "linux",
-      description: { fa: "با دکمه‌ی افزودن، لینک خودکار اضافه می‌شود.", en: "The add button puts the link in the app." },
-      download_links: [{ name: { fa: "دانلود", en: "Download" }, url: "https://github.com/hiddify/hiddify-app/releases/latest", language: "fa" }],
-      import_url: named(`hiddify://import/${link}`),
+      name: "Shadowrocket",
+      platform: "ios",
+      description: { fa: "در بخش Subscribe لینک اشتراک را وارد کنید.", en: "Paste the subscription link under Subscribe." },
+      download_links: download("https://apps.apple.com/app/shadowrocket/id932747118"),
     },
   ];
 };
